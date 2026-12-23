@@ -1,0 +1,5459 @@
+openapi: 3.0.3
+info:
+  title: LCMS API
+  version: 1.0.0-draft
+  description: |
+    Endpoints for the Legal Case Management System (LCMS), version 1.
+
+    Modules in this file: Auth, Users, Lookups, Clients, Companies, Shareholders, Cases, Parties,
+    Proceedings, Sessions (hearings), Documents, Dashboard.
+
+    ## Users
+
+    Only the Principal Attorney (PA) can call these endpoints. Other roles get `403 PA_ONLY`.
+
+    Covers FR-001 to FR-009 and FR-092. Deleting a staff account deactivates it (FR-009),
+    because audit columns (`createdBy`, `updatedBy`, `uploadedBy`) point to the user row.
+
+    Deactivating a user, changing their role or permissions, or resetting their password ends
+    all of their open sessions at once (NFR-020). Their next call gets
+    `401 SESSION_ENDED`.
+
+    Deactivating a lawyer, by delete or by edit, or changing a lawyer's role clears them from all
+    their cases (FR-009, FR-100). The cases show as unassigned, so the PA can reassign them.
+
+    ## Clients, companies and shareholders
+
+    Client and company documents are in the Documents module.
+
+    Access rules:
+
+    - Every user sees and opens all clients, companies, shareholders and their documents
+      (FR-012, FR-025, FR-035). Lawyer limits apply only to cases and their children.
+    - Create and edit need write access (`403 WRITE_NOT_ALLOWED`).
+    - Deleting a client or company needs delete permission (`403 DELETE_NOT_ALLOWED`).
+    - Deleting a shareholder counts as an edit and needs write access (FR-093).
+
+    Deleting a client or company (FR-027, FR-028, FR-036):
+
+    - Any linked case blocks the delete with `409 HAS_LINKED_CASES` and the number of cases.
+    - Without linked cases, the delete removes the client's documents, or the company's
+      shareholders and documents, with their stored files.
+    - The UI calls the delete preview first and sends `confirm=true` only after the user confirms.
+
+    ## Cases and parties
+
+    Proceedings and sessions are in their own modules. Case documents are in the Documents module.
+
+    Access rules:
+
+    - PA and Admin see every case. A lawyer sees only cases assigned to them (FR-011, FR-047).
+      A case outside their scope returns `404`, and so do its parties.
+    - Create and edit need write access. Only the PA assigns or reassigns a lawyer (FR-045, FR-046).
+    - Deleting a case needs delete permission. It removes everything under the case after a
+      confirmation (FR-050).
+    - Deleting a party counts as an edit and needs write access (FR-093).
+    - `caseStatus` and `caseClosing` are derived from the proceedings and never written by users
+      (FR-041, FR-042).
+
+    ## Proceedings and sessions (hearings)
+
+    Proceedings and sessions follow their case: a lawyer sees them only for cases assigned to them,
+    and gets `404` otherwise (FR-069).
+
+    - A court move adds a new proceeding. It never overwrites an earlier one (FR-064, FR-066).
+    - Proceedings are ordered by `proceedingOpening`. They hold no link to a previous proceeding
+      (FR-062). The initial proceeding stays first and cannot be deleted (FR-093).
+    - A case has at most one open proceeding, meaning any status except CLOSED or RESOLVED
+      (FR-096). The API returns `409 OPEN_PROCEEDING_EXISTS` otherwise, and a
+      partial unique index on `CaseProceedings (CaseID)` enforces the same rule in the database.
+    - Every proceeding change recalculates the case status and closing date in the same
+      transaction (FR-041, FR-042).
+    - A session with a future date is an upcoming hearing. `sessionDate` is local time in the
+      firm's time zone (Asia/Beirut).
+    - Create, edit and delete need write access. Deleting a proceeding or session counts as an
+      edit (FR-093).
+    - Upcoming hearings for the dashboard are in the Dashboard module.
+
+    ## Auth
+
+    `POST /auth/login` is the only endpoint that works without a session. It sets an HttpOnly,
+    Secure, SameSite=Strict cookie. Every request resets the 15-minute idle timer; after that,
+    calls return `401 SESSION_EXPIRED` (NFR-004, NFR-008). Network limits (NFR-010 to NFR-012)
+    apply before login: calls from outside the office network or VPN get `403 NETWORK_NOT_ALLOWED`.
+
+    After 5 wrong passwords in a row for one username, login for that username is locked for
+    15 minutes and returns `429 LOGIN_LOCKED` (NFR-021).
+
+    ## Lookups
+
+    Lists for dropdowns and filters. Any signed-in user can read them, except `/lookups/lawyers`
+    (PA and Admin). Only PA and Admin add or edit courts and districts (FR-095). There is no
+    delete, because proceedings point to courts and courts point to districts.
+
+    ## Documents
+
+    Each document belongs to exactly one client, company or case. Case documents stay on the case,
+    not on a proceeding (FR-077).
+
+    - Client and company documents are open to every user (FR-012). Case documents follow
+      the case: a lawyer gets `404` for a case not assigned to them.
+    - Upload, edit and delete need write access. Deleting a document counts as an edit
+      (FR-093). Download needs only read access (FR-079, FR-080).
+    - Limits are placeholders: 25 MB per file; PDF, DOC, DOCX, XLSX, JPG, PNG. The API checks the
+      real content, scans for malware, and stores the file under a random key that is never returned.
+
+    ## Dashboard
+
+    Summary cards and upcoming hearings are for every user, within their scope. The case counts by
+    type and by lawyer are for the PA only (FR-014 to FR-019). Each case counts once, whatever its
+    number of proceedings.
+
+servers:
+  - url: /api/v1
+
+tags:
+  - name: Auth
+    description: Sign in, sign out, current user, own password
+  - name: Users
+    description: Staff accounts (PA only)
+  - name: Clients
+    description: Individual clients
+  - name: Companies
+    description: Corporate clients
+  - name: Shareholders
+    description: Company shareholders
+  - name: Cases
+    description: Legal cases and their initial proceeding
+  - name: Parties
+    description: Parties to a case
+  - name: Proceedings
+    description: Court proceedings of a case
+  - name: Sessions
+    description: Court sessions and hearings
+  - name: Lookups
+    description: Fixed lists, districts, courts and lawyers for dropdowns
+  - name: Documents
+    description: Client, company and case documents
+  - name: Dashboard
+    description: Summary cards, upcoming hearings and PA counts
+
+security:
+  - sessionCookie: []
+
+paths:
+  # ------------------------------------------------------------------- Auth
+  /auth/login:
+    post:
+      tags: [Auth]
+      operationId: login
+      summary: Sign in
+      description: |
+        Signs in and sets the session cookie (NFR-004). The session ends after 15 idle
+        minutes (NFR-008). Wrong username and wrong password return the same message.
+
+        Lockout (NFR-021):
+
+        - After 5 wrong passwords in a row for one username, login for that username is
+          locked for 15 minutes from the 5th failure. It returns `429 LOGIN_LOCKED` with a
+          `Retry-After` header in seconds.
+        - During the lock, even the right password gets `429`.
+        - A successful login resets the count. So does a PA password reset.
+        - Counts are kept in server memory. A server restart clears them.
+        - Unknown usernames are counted and locked the same way, so a `429` does not
+          reveal which usernames exist.
+        - The `401` response never says how many tries are left.
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/AcceptLanguage'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoginRequest'
+            example:
+              username: nadine
+              password: '********'
+      responses:
+        '200':
+          description: Signed in.
+          headers:
+            Set-Cookie:
+              description: The session cookie.
+              schema:
+                type: string
+              example: LCMS_SESSION=3f9a1c...; Path=/; HttpOnly; Secure; SameSite=Strict
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LoginResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/InvalidCredentials'
+        '403':
+          $ref: '#/components/responses/ForbiddenLogin'
+        '429':
+          $ref: '#/components/responses/LoginLocked'
+
+  /auth/logout:
+    post:
+      tags: [Auth]
+      operationId: logout
+      summary: Sign out
+      description: Ends the session.
+      responses:
+        '204':
+          description: Signed out.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /auth/me:
+    get:
+      tags: [Auth]
+      operationId: getCurrentUser
+      summary: Get the signed-in user
+      description: >
+        Returns the signed-in user and the flags the UI uses to show or hide buttons and
+        menu items (FR-013).
+      parameters:
+        - $ref: '#/components/parameters/AcceptLanguage'
+      responses:
+        '200':
+          description: The signed-in user.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MeResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenNetwork'
+
+  /auth/change-password:
+    post:
+      tags: [Auth]
+      operationId: changePassword
+      summary: Change your own password
+      description: >
+        Any signed-in user changes their own password (FR-091). The user's
+        other sessions end.
+      parameters:
+        - $ref: '#/components/parameters/AcceptLanguage'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ChangePasswordRequest'
+            example:
+              currentPassword: '********'
+              newPassword: '********'
+      responses:
+        '204':
+          description: Password changed.
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenNetwork'
+        '422':
+          $ref: '#/components/responses/PasswordValidationFailed'
+
+  # --------------------------------------------------------------- Users
+  /users:
+    get:
+      tags: [Users]
+      operationId: listUsers
+      summary: List staff accounts
+      description: >
+        Returns staff accounts with names, roles, access levels and delete
+        permissions (FR-007).
+      parameters:
+        - $ref: '#/components/parameters/AcceptLanguage'
+        - name: q
+          in: query
+          description: General search over name and username.
+          schema:
+            type: string
+        - name: role
+          in: query
+          schema:
+            $ref: '#/components/schemas/Role'
+        - name: isActive
+          in: query
+          schema:
+            type: boolean
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+        - name: sort
+          in: query
+          description: Field to sort by. A leading `-` sorts descending.
+          schema:
+            type: string
+            enum: [name, -name, username, -username, role, -role, createdAt, -createdAt]
+            default: name
+      responses:
+        '200':
+          description: A page of staff accounts.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenPaOnly'
+
+    post:
+      tags: [Users]
+      operationId: createUser
+      summary: Create a staff account
+      description: |
+        Creates a staff account and assigns its role and permissions (FR-003 to FR-006).
+
+        - `canWrite` matters for lawyers only (FR-005). For `PA` and `ADMIN` the API saves it as `true` (FR-010).
+        - For `PA` the API also saves `canDelete` as `true` (FR-002).
+        - The password is stored hashed and is never returned.
+      parameters:
+        - $ref: '#/components/parameters/AcceptLanguage'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateUserRequest'
+            example:
+              name: Nadine Khoury
+              username: nadine
+              password: temporary-password
+              role: LAWYER
+              canWrite: true
+              canDelete: false
+      responses:
+        '201':
+          description: Account created.
+          headers:
+            Location:
+              description: URL of the new account.
+              schema:
+                type: string
+              example: /api/v1/users/4
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/User'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenPaOnly'
+        '409':
+          description: The username is already used.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error:
+                  code: USERNAME_TAKEN
+                  message: This username is already used.
+                  details:
+                    - field: username
+                      code: USERNAME_TAKEN
+                      message: Choose another username.
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+
+  /users/{id}:
+    parameters:
+      - $ref: '#/components/parameters/UserId'
+      - $ref: '#/components/parameters/AcceptLanguage'
+
+    get:
+      tags: [Users]
+      operationId: getUser
+      summary: Get a staff account
+      responses:
+        '200':
+          description: The staff account.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/User'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenPaOnly'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+    patch:
+      tags: [Users]
+      operationId: updateUser
+      summary: Edit a staff account
+      description: |
+        Changes the name, role or permissions of a staff account (FR-006, FR-008).
+        Send only the fields that change.
+
+        The API blocks any change that leaves no active PA (`409 LAST_PA`).
+
+        Setting `isActive` to `false`, or changing `role`, `canWrite` or `canDelete`, ends
+        all of that user's open sessions at once (NFR-020). Their next call
+        gets `401 SESSION_ENDED`, and their new rights apply when they sign in again. A PATCH
+        that changes only `name` keeps their sessions.
+
+        Setting `isActive` to `false`, or changing `role` from `LAWYER` to another role, also
+        clears `assignedLawyerId` on every case assigned to that user, the same as
+        `DELETE /users/{id}` (FR-100). The cases show as unassigned: the PA finds them with
+        `GET /cases?unassigned=true` and reassigns them. Reactivating the user, or making them
+        a lawyer again, does not restore the old assignments. The response says how many
+        cases were cleared.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateUserRequest'
+            example:
+              role: ADMIN
+      responses:
+        '200':
+          description: The updated staff account, and how many cases lost their lawyer.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UpdateUserResponse'
+              example:
+                user:
+                  id: 4
+                  name: Nadine Khoury
+                  username: nadine
+                  role: ADMIN
+                  canWrite: true
+                  canDelete: false
+                  isActive: true
+                  createdAt: '2026-12-01T10:00:00+02:00'
+                unassignedCases: 7
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenPaOnly'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/LastPa'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+
+    delete:
+      tags: [Users]
+      operationId: deleteUser
+      summary: Delete (deactivate) a staff account
+      description: |
+        Deactivates the account (FR-009, FR-100):
+
+        - Sets `isActive` to `false`. The user can no longer log in.
+        - Clears `assignedLawyerId` on every case assigned to the user.
+        - Keeps the row, because audit columns point to it.
+        - Ends all of the user's open sessions at once, so they cannot keep working until
+          the idle timeout (NFR-020).
+
+        The API blocks deleting the last active PA (`409 LAST_PA`).
+      responses:
+        '200':
+          description: Account deactivated.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeleteUserResponse'
+              example:
+                deactivated: true
+                unassignedCases: 7
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenPaOnly'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/LastPa'
+
+  /users/{id}/reset-password:
+    parameters:
+      - $ref: '#/components/parameters/UserId'
+      - $ref: '#/components/parameters/AcceptLanguage'
+
+    post:
+      tags: [Users]
+      operationId: resetUserPassword
+      summary: Reset a staff member's password
+      description: >
+        The PA sets a new password for a staff account (FR-092).
+        All open sessions of that user end (NFR-020), and any login lock on their
+        username is cleared (NFR-021).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ResetPasswordRequest'
+            example:
+              newPassword: new-temporary-password
+      responses:
+        '204':
+          description: Password reset.
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenPaOnly'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          description: The new password is too short.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error:
+                  code: VALIDATION_FAILED
+                  message: Some fields are not valid.
+                  details:
+                    - field: newPassword
+                      code: PASSWORD_TOO_SHORT
+                      message: The password must have at least 8 characters.
+
+  # ------------------------------------------------------------- Clients
+  /clients:
+    get:
+      tags: [Clients]
+      operationId: listClients
+      summary: List clients
+      description: >
+        Returns all clients (FR-024, FR-012). `q` searches first name,
+        last name, both phone numbers, email and job (FR-081, FR-082).
+      parameters:
+        - $ref: '#/components/parameters/AcceptLanguage'
+        - $ref: '#/components/parameters/Q'
+        - name: name
+          in: query
+          description: Matches first or last name.
+          schema:
+            type: string
+        - name: phone
+          in: query
+          description: Matches either phone number.
+          schema:
+            type: string
+        - name: email
+          in: query
+          schema:
+            type: string
+        - name: job
+          in: query
+          schema:
+            type: string
+        - name: createdBy
+          in: query
+          description: User ID of the creator.
+          schema:
+            type: integer
+        - name: createdFrom
+          in: query
+          schema:
+            type: string
+            format: date
+        - name: createdTo
+          in: query
+          schema:
+            type: string
+            format: date
+        - name: hasCases
+          in: query
+          schema:
+            type: boolean
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+        - name: sort
+          in: query
+          description: A leading `-` sorts descending.
+          schema:
+            type: string
+            enum: [lastName, -lastName, firstName, -firstName, createdAt, -createdAt]
+            default: lastName
+      responses:
+        '200':
+          description: A page of clients.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ClientList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenNetwork'
+
+    post:
+      tags: [Clients]
+      operationId: createClient
+      summary: Create a client
+      description: |
+        Creates an individual client (FR-020, FR-021).
+
+        - `email` must be unique (`409 EMAIL_TAKEN`).
+        - Draft rule: `dob` cannot be in the future (`422`).
+      parameters:
+        - $ref: '#/components/parameters/AcceptLanguage'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ClientCreateRequest'
+            example:
+              firstName: Rami
+              lastName: Haddad
+              dob: '1980-04-02'
+              job: Engineer
+              phoneNumber1: '+961 3 123 456'
+              phoneNumber2: null
+              email: rami.haddad@example.com
+              address1: Hamra, Beirut
+              address2: null
+              remarks: null
+      responses:
+        '201':
+          description: Client created.
+          headers:
+            Location:
+              schema:
+                type: string
+              example: /api/v1/clients/12
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Client'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenWrite'
+        '409':
+          $ref: '#/components/responses/EmailTaken'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+
+  /clients/{id}:
+    parameters:
+      - $ref: '#/components/parameters/ClientId'
+      - $ref: '#/components/parameters/AcceptLanguage'
+
+    get:
+      tags: [Clients]
+      operationId: getClient
+      summary: Get a client
+      responses:
+        '200':
+          description: The client.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Client'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenNetwork'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+    patch:
+      tags: [Clients]
+      operationId: updateClient
+      summary: Edit a client
+      description: >
+        Send only the fields that change (FR-022). `null` clears a nullable field.
+        Same rules as create.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ClientUpdateRequest'
+            example:
+              phoneNumber2: '+961 1 654 321'
+      responses:
+        '200':
+          description: The updated client.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Client'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenWrite'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/EmailTaken'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+
+    delete:
+      tags: [Clients]
+      operationId: deleteClient
+      summary: Delete a client
+      description: |
+        Deletes the client, its documents and their stored files, in one transaction
+        (FR-027, FR-028). Call `GET /clients/{id}/delete-preview` first.
+      parameters:
+        - $ref: '#/components/parameters/Confirm'
+      responses:
+        '200':
+          description: Client deleted.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ClientDeleteResponse'
+        '400':
+          $ref: '#/components/responses/ConfirmationRequired'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenDelete'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/HasLinkedCases'
+
+  /clients/{id}/delete-preview:
+    parameters:
+      - $ref: '#/components/parameters/ClientId'
+      - $ref: '#/components/parameters/AcceptLanguage'
+    get:
+      tags: [Clients]
+      operationId: previewClientDelete
+      summary: Preview a client delete
+      description: >
+        Shows what a delete removes, or why it is blocked. When `linkedCases` is more
+        than 0, `canDelete` is false and the UI shows the block message instead of the
+        confirmation. Needs delete permission.
+      responses:
+        '200':
+          description: The delete preview.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ClientDeletePreview'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenDelete'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /clients/{id}/cases:
+    parameters:
+      - $ref: '#/components/parameters/ClientId'
+      - $ref: '#/components/parameters/AcceptLanguage'
+    get:
+      tags: [Clients]
+      operationId: listClientCases
+      summary: List a client's cases
+      description: The client's cases that the user may see (FR-026).
+      parameters:
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+        - $ref: '#/components/parameters/CaseSort'
+      responses:
+        '200':
+          description: A page of cases.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CaseList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenNetwork'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  # -------------------------------------------------------------- Companies
+  /companies:
+    get:
+      tags: [Companies]
+      operationId: listCompanies
+      summary: List companies
+      description: >
+        Returns all companies (FR-034, FR-012). `q` searches company
+        name, additional name, registry number, financial number and main activity.
+      parameters:
+        - $ref: '#/components/parameters/AcceptLanguage'
+        - $ref: '#/components/parameters/Q'
+        - name: type
+          in: query
+          schema:
+            $ref: '#/components/schemas/CompanyType'
+        - name: status
+          in: query
+          schema:
+            $ref: '#/components/schemas/CompanyStatus'
+        - name: registrationPlace
+          in: query
+          schema:
+            type: string
+        - name: establishedFrom
+          in: query
+          schema:
+            type: string
+            format: date
+        - name: establishedTo
+          in: query
+          schema:
+            type: string
+            format: date
+        - name: shareholderName
+          in: query
+          schema:
+            type: string
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+        - name: sort
+          in: query
+          description: A leading `-` sorts descending.
+          schema:
+            type: string
+            enum: [companyName, -companyName, commercialRegistryNumber, -commercialRegistryNumber, dateOfEstablishment, -dateOfEstablishment, createdAt, -createdAt]
+            default: companyName
+      responses:
+        '200':
+          description: A page of companies.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CompanyList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenNetwork'
+
+    post:
+      tags: [Companies]
+      operationId: createCompany
+      summary: Create a company
+      description: |
+        Creates a company (FR-029, FR-030). `shareholders` is optional and saves in the
+        same transaction.
+
+        - `commercialRegistryNumber` must be unique (`409 REGISTRY_NUMBER_TAKEN`).
+      parameters:
+        - $ref: '#/components/parameters/AcceptLanguage'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CompanyCreateRequest'
+            example:
+              companyName: Cedar Trading SARL
+              additionalName: null
+              address: Achrafieh, Beirut
+              type: SARL
+              status: ACTIVE
+              commercialRegistryNumber: 2015/12345
+              financialNumber: '3344556'
+              registrationPlace: Beirut
+              dateOfEstablishment: '2015-06-01'
+              companyDuration: 99 years
+              mainActivity: Import and export
+              capital: 30000000
+              signatureAuthority: Manager alone
+              companyLawyer: null
+              notes: null
+              shareholders:
+                - personName: Rami Haddad
+                  phoneNumber: '+961 3 123 456'
+                  numberOfShares: 600
+      responses:
+        '201':
+          description: Company created.
+          headers:
+            Location:
+              schema:
+                type: string
+              example: /api/v1/companies/21
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Company'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenWrite'
+        '409':
+          $ref: '#/components/responses/RegistryNumberTaken'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+
+  /companies/{id}:
+    parameters:
+      - $ref: '#/components/parameters/CompanyId'
+      - $ref: '#/components/parameters/AcceptLanguage'
+
+    get:
+      tags: [Companies]
+      operationId: getCompany
+      summary: Get a company with its shareholders
+      responses:
+        '200':
+          description: The company.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Company'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenNetwork'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+    patch:
+      tags: [Companies]
+      operationId: updateCompany
+      summary: Edit a company
+      description: >
+        Company fields only (FR-031). Change shareholders through their own endpoints.
+        Send only the fields that change.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CompanyUpdateRequest'
+            example:
+              status: UNDER_LIQUIDATION
+      responses:
+        '200':
+          description: The updated company.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Company'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenWrite'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/RegistryNumberTaken'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+
+    delete:
+      tags: [Companies]
+      operationId: deleteCompany
+      summary: Delete a company
+      description: |
+        Deletes the company, its shareholders, its documents and their stored files,
+        in one transaction (FR-036). Call `GET /companies/{id}/delete-preview` first.
+      parameters:
+        - $ref: '#/components/parameters/Confirm'
+      responses:
+        '200':
+          description: Company deleted.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CompanyDeleteResponse'
+        '400':
+          $ref: '#/components/responses/ConfirmationRequired'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenDelete'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/HasLinkedCases'
+
+  /companies/{id}/delete-preview:
+    parameters:
+      - $ref: '#/components/parameters/CompanyId'
+      - $ref: '#/components/parameters/AcceptLanguage'
+    get:
+      tags: [Companies]
+      operationId: previewCompanyDelete
+      summary: Preview a company delete
+      description: >
+        Shows what a delete removes, or why it is blocked. Needs delete permission.
+      responses:
+        '200':
+          description: The delete preview.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CompanyDeletePreview'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenDelete'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /companies/{id}/cases:
+    parameters:
+      - $ref: '#/components/parameters/CompanyId'
+      - $ref: '#/components/parameters/AcceptLanguage'
+    get:
+      tags: [Companies]
+      operationId: listCompanyCases
+      summary: List a company's cases
+      description: The company's cases that the user may see (FR-035).
+      parameters:
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+        - $ref: '#/components/parameters/CaseSort'
+      responses:
+        '200':
+          description: A page of cases.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CaseList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenNetwork'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  # ----------------------------------------------------------- Shareholders
+  /companies/{id}/shareholders:
+    parameters:
+      - $ref: '#/components/parameters/CompanyId'
+      - $ref: '#/components/parameters/AcceptLanguage'
+
+    get:
+      tags: [Shareholders]
+      operationId: listShareholders
+      summary: List a company's shareholders
+      responses:
+        '200':
+          description: All shareholders of the company. Not paged.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Shareholder'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenNetwork'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+    post:
+      tags: [Shareholders]
+      operationId: createShareholder
+      summary: Add a shareholder
+      description: Needs write access (FR-032).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ShareholderCreateRequest'
+            example:
+              personName: Lina Haddad
+              phoneNumber: '+961 70 111 222'
+              numberOfShares: 400
+      responses:
+        '201':
+          description: Shareholder added.
+          headers:
+            Location:
+              schema:
+                type: string
+              example: /api/v1/shareholders/78
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Shareholder'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenWrite'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+
+  /shareholders/{id}:
+    parameters:
+      - $ref: '#/components/parameters/ShareholderId'
+      - $ref: '#/components/parameters/AcceptLanguage'
+
+    patch:
+      tags: [Shareholders]
+      operationId: updateShareholder
+      summary: Edit a shareholder
+      description: Send only the fields that change. Needs write access (FR-032).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ShareholderUpdateRequest'
+            example:
+              numberOfShares: 450
+      responses:
+        '200':
+          description: The updated shareholder.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Shareholder'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenWrite'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+
+    delete:
+      tags: [Shareholders]
+      operationId: deleteShareholder
+      summary: Remove a shareholder
+      description: Counts as an edit, so it needs write access (FR-093).
+      responses:
+        '204':
+          description: Shareholder removed.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenWrite'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  # ------------------------------------------------------------------ Cases
+  /cases:
+    get:
+      tags: [Cases]
+      operationId: listCases
+      summary: List cases
+      description: |
+        Returns the cases the user may see (FR-047, FR-049, FR-084). Each case appears once.
+
+        `q` searches subject, client or company name, POA number, lawyer name, and the
+        official case numbers and court names of all proceedings.
+
+        `officialCaseNumber`, `courtId` and `courtDegree` match any proceeding of the case,
+        current or past (FR-049).
+      parameters:
+        - $ref: '#/components/parameters/AcceptLanguage'
+        - $ref: '#/components/parameters/Q'
+        - name: caseType
+          in: query
+          schema:
+            $ref: '#/components/schemas/CaseType'
+        - name: caseStatus
+          in: query
+          schema:
+            $ref: '#/components/schemas/CaseStatus'
+        - name: standing
+          in: query
+          schema:
+            $ref: '#/components/schemas/Standing'
+        - name: clientId
+          in: query
+          schema:
+            type: integer
+        - name: companyId
+          in: query
+          schema:
+            type: integer
+        - name: openingFrom
+          in: query
+          schema:
+            type: string
+            format: date
+        - name: openingTo
+          in: query
+          schema:
+            type: string
+            format: date
+        - name: officialCaseNumber
+          in: query
+          schema:
+            type: string
+        - name: courtId
+          in: query
+          schema:
+            type: integer
+        - name: courtDegree
+          in: query
+          schema:
+            $ref: '#/components/schemas/CourtDegree'
+        - name: assignedLawyerId
+          in: query
+          description: PA and Admin only. Ignored for lawyers, who see only their own cases.
+          schema:
+            type: integer
+        - name: unassigned
+          in: query
+          description: PA and Admin only. `true` returns cases with no assigned lawyer.
+          schema:
+            type: boolean
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+        - $ref: '#/components/parameters/CaseSort'
+      responses:
+        '200':
+          description: A page of cases.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CaseList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenNetwork'
+
+    post:
+      tags: [Cases]
+      operationId: createCase
+      summary: Create a case with its initial proceeding
+      description: |
+        One form creates the case, its initial proceeding and any parties, in one
+        transaction. If any part fails, nothing is saved (FR-037, FR-052, FR-053).
+
+        - Send exactly one of `clientId` or `companyId` (`422 CLIENT_OR_COMPANY_REQUIRED`).
+          Any user with write access can pick any client or company (FR-012).
+        - The API sets the initial proceeding's `transitionType` to `INITIAL_FILING` (FR-062).
+        - `proceedingOpening` defaults to `caseOpening`.
+        - `assignedLawyerId` is optional and PA only (FR-045). From a lawyer, the API ignores it
+          and assigns the case to them. From an Admin, a value returns `403 ASSIGN_NOT_ALLOWED`.
+        - `caseStatus` and `caseClosing` are derived (FR-041, FR-042) and not accepted.
+        - The same court and official case number used together returns `409 CASE_NUMBER_TAKEN`.
+      parameters:
+        - $ref: '#/components/parameters/AcceptLanguage'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CaseCreateRequest'
+            example:
+              caseSubject: Unpaid lease
+              caseType: CIVIL
+              standing: PLAINTIFF
+              caseOpening: '2026-12-01'
+              clientId: 12
+              companyId: null
+              assignedLawyerId: 4
+              poaNumber: 1234/2026
+              poaNature: General
+              caseDescription: Tenant stopped paying rent in June.
+              remarks: null
+              initialProceeding:
+                officialCaseNumber: null
+                courtId: 7
+                courtDegree: FIRST_INSTANCE
+                judgeName: null
+                judgeRoom: null
+                proceedingStatus: NEW
+                proceedingOpening: '2026-12-01'
+              parties:
+                - name: Karim Nassar
+                  standing: DEFENDANT
+                  remarks: Tenant
+      responses:
+        '201':
+          description: Case created with its initial proceeding.
+          headers:
+            Location:
+              schema:
+                type: string
+              example: /api/v1/cases/88
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Case'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenCreateCase'
+        '409':
+          $ref: '#/components/responses/CaseNumberTaken'
+        '422':
+          $ref: '#/components/responses/CaseValidationFailed'
+
+  /cases/{id}:
+    parameters:
+      - $ref: '#/components/parameters/CaseId'
+      - $ref: '#/components/parameters/AcceptLanguage'
+
+    get:
+      tags: [Cases]
+      operationId: getCase
+      summary: Get a case
+      description: >
+        Returns the case with its parties and its proceedings, oldest first by
+        `proceedingOpening` (FR-047, FR-068).
+      responses:
+        '200':
+          description: The case.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Case'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenNetwork'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+    patch:
+      tags: [Cases]
+      operationId: updateCase
+      summary: Edit a case
+      description: |
+        Send only the fields that change (FR-039, FR-041, FR-048).
+
+        - Exactly one of `clientId` or `companyId` must stay set. To switch, send
+          `clientId: null` with a `companyId`.
+        - `caseStatus`, `caseClosing` and `assignedLawyerId` return `422 READ_ONLY_FIELD`.
+          Use `PUT /cases/{id}/assigned-lawyer` to change the lawyer.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CaseUpdateRequest'
+            example:
+              poaNumber: 1250/2026
+      responses:
+        '200':
+          description: The updated case.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Case'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenWrite'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/CaseValidationFailed'
+
+    delete:
+      tags: [Cases]
+      operationId: deleteCase
+      summary: Delete a case
+      description: |
+        Deletes the case, its proceedings, sessions, parties, documents and stored files,
+        in one transaction (FR-050). Call `GET /cases/{id}/delete-preview` first.
+      parameters:
+        - $ref: '#/components/parameters/Confirm'
+      responses:
+        '200':
+          description: Case deleted.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CaseDeleteResponse'
+        '400':
+          $ref: '#/components/responses/ConfirmationRequired'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenDelete'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /cases/{id}/assigned-lawyer:
+    parameters:
+      - $ref: '#/components/parameters/CaseId'
+      - $ref: '#/components/parameters/AcceptLanguage'
+    put:
+      tags: [Cases]
+      operationId: assignCaseLawyer
+      summary: Assign or reassign the case lawyer
+      description: >
+        PA only (FR-045, FR-046). `null` removes the assignment. The user must be an
+        active lawyer. The previous lawyer loses access to the case at once.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AssignLawyerRequest'
+            example:
+              lawyerId: 5
+      responses:
+        '200':
+          description: The updated case.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Case'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenAssign'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          description: The user is not an active lawyer.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error:
+                  code: NOT_A_LAWYER
+                  message: Choose an active Associate Attorney.
+                  details:
+                    - field: lawyerId
+                      code: NOT_A_LAWYER
+
+  /cases/{id}/delete-preview:
+    parameters:
+      - $ref: '#/components/parameters/CaseId'
+      - $ref: '#/components/parameters/AcceptLanguage'
+    get:
+      tags: [Cases]
+      operationId: previewCaseDelete
+      summary: Preview a case delete
+      description: >
+        Shows what a delete removes, so the UI can ask the user to confirm (FR-050).
+        Needs delete permission.
+      responses:
+        '200':
+          description: The delete preview.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CaseDeletePreview'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenDelete'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  # ---------------------------------------------------------------- Parties
+  /cases/{id}/parties:
+    parameters:
+      - $ref: '#/components/parameters/CaseId'
+      - $ref: '#/components/parameters/AcceptLanguage'
+
+    get:
+      tags: [Parties]
+      operationId: listParties
+      summary: List a case's parties
+      description: Parties belong to the case, not to a proceeding (FR-067).
+      responses:
+        '200':
+          description: All parties of the case. Not paged.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Party'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenNetwork'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+    post:
+      tags: [Parties]
+      operationId: createParty
+      summary: Add a party
+      description: Needs write access (FR-043, FR-044).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PartyCreateRequest'
+            example:
+              name: Karim Nassar
+              standing: DEFENDANT
+              remarks: Tenant
+      responses:
+        '201':
+          description: Party added.
+          headers:
+            Location:
+              schema:
+                type: string
+              example: /api/v1/parties/301
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Party'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenWrite'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+
+  /parties/{id}:
+    parameters:
+      - $ref: '#/components/parameters/PartyId'
+      - $ref: '#/components/parameters/AcceptLanguage'
+
+    patch:
+      tags: [Parties]
+      operationId: updateParty
+      summary: Edit a party
+      description: Send only the fields that change. Needs write access (FR-044).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PartyUpdateRequest'
+            example:
+              standing: OPPOSING_PARTY
+      responses:
+        '200':
+          description: The updated party.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Party'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenWrite'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+
+    delete:
+      tags: [Parties]
+      operationId: deleteParty
+      summary: Remove a party
+      description: Counts as an edit, so it needs write access (FR-093).
+      responses:
+        '204':
+          description: Party removed.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenWrite'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  # ------------------------------------------------------------ Proceedings
+  /cases/{id}/proceedings:
+    parameters:
+      - $ref: '#/components/parameters/CaseId'
+      - $ref: '#/components/parameters/AcceptLanguage'
+
+    get:
+      tags: [Proceedings]
+      operationId: listProceedings
+      summary: List a case's proceedings
+      description: >
+        All proceedings of the case, ordered by `proceedingOpening`, oldest first.
+        Proceedings that open on the same day follow the order they were created
+        (FR-068, FR-062).
+      responses:
+        '200':
+          description: All proceedings of the case. Not paged.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Proceeding'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenNetwork'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+    post:
+      tags: [Proceedings]
+      operationId: createProceeding
+      summary: Add a later proceeding (court move)
+      description: |
+        Adds a proceeding when the case moves court. It never overwrites an earlier one
+        and never creates a new case (FR-061 to FR-066).
+
+        - `transitionType` cannot be `INITIAL_FILING` (FR-063).
+        - Any court is allowed, including one the case used before (FR-064).
+        - Draft rule: `proceedingOpening` cannot be before the initial proceeding's
+          opening date (`422 OPENING_BEFORE_INITIAL`).
+        - A case has at most one open proceeding (FR-096). If the new proceeding
+          is open and the case already has an open one, `closeProceeding` must close that
+          one in the same call. Otherwise: `409 OPEN_PROCEEDING_EXISTS`. A new proceeding
+          sent as CLOSED or RESOLVED, to record past history, needs no `closeProceeding`.
+        - `closeProceeding.id` must be the case's open proceeding (FR-065, FR-096). Any other
+          ID returns `422 NOT_OPEN_PROCEEDING`: a closed proceeding, one from another case, or
+          any ID when the case has no open proceeding. Its status must be CLOSED or RESOLVED,
+          with a closing date.
+        - The new proceeding, the closed one and the case status save in one transaction.
+          The API closes the old proceeding before it inserts the new one, so the database
+          index never sees two open proceedings.
+        - If two requests add or reopen a proceeding for the same case at the same moment,
+          both can pass the check. The database index then rejects the second one. The API
+          catches that error and returns the same `409 OPEN_PROCEEDING_EXISTS`, never `500`
+          (FR-096).
+        - Parties, documents, POA and lawyer stay on the case unchanged (FR-067).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ProceedingCreateRequest'
+            example:
+              transitionType: APPEAL
+              transitionReason: Appeal against the first-instance ruling
+              officialCaseNumber: null
+              courtId: 9
+              courtDegree: APPEAL
+              judgeName: null
+              judgeRoom: null
+              proceedingStatus: NEW
+              proceedingOpening: '2027-01-10'
+              remarks: null
+              closeProceeding:
+                id: 140
+                proceedingStatus: RESOLVED
+                proceedingClosing: '2027-01-05'
+                outcome: Ruling for the defendant
+      responses:
+        '201':
+          description: Proceeding added.
+          headers:
+            Location:
+              schema:
+                type: string
+              example: /api/v1/proceedings/152
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProceedingCreateResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenWrite'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/ProceedingConflict'
+        '422':
+          $ref: '#/components/responses/ProceedingValidationFailed'
+
+  /proceedings/{id}:
+    parameters:
+      - $ref: '#/components/parameters/ProceedingId'
+      - $ref: '#/components/parameters/AcceptLanguage'
+
+    get:
+      tags: [Proceedings]
+      operationId: getProceeding
+      summary: Get a proceeding
+      responses:
+        '200':
+          description: The proceeding.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Proceeding'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenNetwork'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+    patch:
+      tags: [Proceedings]
+      operationId: updateProceeding
+      summary: Edit a proceeding
+      description: |
+        Send only the fields that change (FR-054 to FR-060). The API records who made
+        the change and when (FR-070).
+
+        Moving a CLOSED or RESOLVED proceeding back to an open status returns
+        `409 OPEN_PROCEEDING_EXISTS` when the case already has another open proceeding
+        (FR-096). Close that one first. When reopening, send
+        `proceedingClosing: null` as well.
+
+        If two requests add or reopen a proceeding for the same case at the same moment,
+        both can pass the check. The database index then rejects the second one. The API
+        catches that error and returns the same `409 OPEN_PROCEEDING_EXISTS`, never `500`
+        (FR-096).
+
+        After the change, the API recalculates the case status and closing date in the
+        same transaction (FR-041, FR-042), and returns them.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ProceedingUpdateRequest'
+            example:
+              proceedingStatus: RESOLVED
+              proceedingClosing: '2027-03-02'
+              outcome: Appeal rejected
+      responses:
+        '200':
+          description: The updated proceeding and the case's new status.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProceedingUpdateResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenWrite'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/ProceedingConflict'
+        '422':
+          $ref: '#/components/responses/ProceedingValidationFailed'
+
+    delete:
+      tags: [Proceedings]
+      operationId: deleteProceeding
+      summary: Delete a proceeding
+      description: |
+        Deletes the proceeding and its sessions, then recalculates the case status.
+        Counts as an edit, so it needs write access (FR-093).
+
+        The initial proceeding cannot be deleted (`409 INITIAL_PROCEEDING`, FR-093).
+      responses:
+        '204':
+          description: Proceeding deleted.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenWrite'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/InitialProceeding'
+
+  # ------------------------------------------------------- Sessions (hearings)
+  /proceedings/{id}/sessions:
+    parameters:
+      - $ref: '#/components/parameters/ProceedingId'
+      - $ref: '#/components/parameters/AcceptLanguage'
+    post:
+      tags: [Sessions]
+      operationId: createSession
+      summary: Add a session (hearing)
+      description: >
+        Adds a hearing date to a proceeding (FR-071). A session with a future
+        date is an upcoming hearing. After the hearing, users add its summary (FR-072).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SessionCreateRequest'
+            example:
+              sessionDate: '2026-12-17T09:30:00'
+              summary: null
+      responses:
+        '201':
+          description: Session added.
+          headers:
+            Location:
+              schema:
+                type: string
+              example: /api/v1/sessions/501
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Session'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenWrite'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/SessionValidationFailed'
+
+  /cases/{id}/sessions:
+    parameters:
+      - $ref: '#/components/parameters/CaseId'
+      - $ref: '#/components/parameters/AcceptLanguage'
+    get:
+      tags: [Sessions]
+      operationId: listCaseSessions
+      summary: List all sessions of a case
+      description: >
+        All sessions of the case, across all its proceedings, newest first (FR-068, FR-074).
+      parameters:
+        - name: proceedingId
+          in: query
+          description: Show only the sessions of this proceeding (FR-074).
+          schema:
+            type: integer
+        - name: from
+          in: query
+          schema:
+            type: string
+            format: date
+        - name: to
+          in: query
+          schema:
+            type: string
+            format: date
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+      responses:
+        '200':
+          description: A page of sessions.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SessionList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenNetwork'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /sessions:
+    get:
+      tags: [Sessions]
+      operationId: listSessions
+      summary: List sessions across cases (calendar)
+      description: |
+        Sessions across all cases the user may see, for a calendar view (FR-073).
+        Lawyers see sessions of their assigned cases only. PA and Admin see all, and
+        may filter by lawyer (FR-094).
+
+        `from` and `to` are required and can be up to 92 days apart
+        (`422 DATE_RANGE_TOO_LONG`).
+      parameters:
+        - $ref: '#/components/parameters/AcceptLanguage'
+        - name: from
+          in: query
+          required: true
+          schema:
+            type: string
+            format: date
+          example: '2026-12-01'
+        - name: to
+          in: query
+          required: true
+          schema:
+            type: string
+            format: date
+          example: '2026-12-31'
+        - name: courtId
+          in: query
+          schema:
+            type: integer
+        - name: lawyerId
+          in: query
+          description: PA and Admin only. Ignored for lawyers.
+          schema:
+            type: integer
+      responses:
+        '200':
+          description: All sessions in the date range, oldest first. Not paged; the range limits the size.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/CalendarSession'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenNetwork'
+        '422':
+          $ref: '#/components/responses/SessionValidationFailed'
+
+  /sessions/{id}:
+    parameters:
+      - $ref: '#/components/parameters/SessionId'
+      - $ref: '#/components/parameters/AcceptLanguage'
+
+    get:
+      tags: [Sessions]
+      operationId: getSession
+      summary: Get a session
+      responses:
+        '200':
+          description: The session.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Session'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenNetwork'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+    patch:
+      tags: [Sessions]
+      operationId: updateSession
+      summary: Edit a session
+      description: >
+        Change the date or add the summary after the hearing (FR-072). Send only the
+        fields that change. `proceedingId` cannot change.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SessionUpdateRequest'
+            example:
+              summary: Judge asked for the lease contract. Next session set for 14 January.
+      responses:
+        '200':
+          description: The updated session.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Session'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenWrite'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/SessionValidationFailed'
+
+    delete:
+      tags: [Sessions]
+      operationId: deleteSession
+      summary: Delete a session
+      description: Counts as an edit, so it needs write access (FR-093).
+      responses:
+        '204':
+          description: Session deleted.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenWrite'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  # ---------------------------------------------------------------- Lookups
+  /lookups/enums:
+    get:
+      tags: [Lookups]
+      operationId: getEnums
+      summary: Get every fixed list with English and Arabic labels
+      description: >
+        Codes are stored and sent as-is; the UI shows the label for the chosen
+        language (FR-089). Lists from FR-001, FR-040, FR-042, FR-044, FR-055,
+        FR-058, FR-059, FR-063, FR-097, FR-098 and FR-099.
+      parameters:
+        - $ref: '#/components/parameters/AcceptLanguage'
+      responses:
+        '200':
+          description: All fixed lists.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EnumLists'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenNetwork'
+
+  /lookups/districts:
+    get:
+      tags: [Lookups]
+      operationId: listDistricts
+      summary: List districts
+      parameters:
+        - $ref: '#/components/parameters/AcceptLanguage'
+      responses:
+        '200':
+          description: All districts, by name. Not paged.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/District'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenNetwork'
+
+    post:
+      tags: [Lookups]
+      operationId: createDistrict
+      summary: Add a district
+      description: PA and Admin only (FR-095).
+      parameters:
+        - $ref: '#/components/parameters/AcceptLanguage'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DistrictRequest'
+            example:
+              name: Mount Lebanon
+      responses:
+        '201':
+          description: District added.
+          headers:
+            Location:
+              schema:
+                type: string
+              example: /api/v1/lookups/districts/2
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/District'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenPaOrAdmin'
+        '409':
+          $ref: '#/components/responses/NameTaken'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+
+  /lookups/districts/{id}:
+    parameters:
+      - $ref: '#/components/parameters/DistrictId'
+      - $ref: '#/components/parameters/AcceptLanguage'
+    patch:
+      tags: [Lookups]
+      operationId: updateDistrict
+      summary: Rename a district
+      description: PA and Admin only (FR-095). There is no delete.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DistrictRequest'
+      responses:
+        '200':
+          description: The updated district.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/District'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenPaOrAdmin'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/NameTaken'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+
+  /lookups/courts:
+    get:
+      tags: [Lookups]
+      operationId: listCourts
+      summary: List courts
+      parameters:
+        - $ref: '#/components/parameters/AcceptLanguage'
+        - name: districtId
+          in: query
+          schema:
+            type: integer
+      responses:
+        '200':
+          description: All courts, by name. Not paged.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Court'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenNetwork'
+
+    post:
+      tags: [Lookups]
+      operationId: createCourt
+      summary: Add a court
+      description: PA and Admin only (FR-095).
+      parameters:
+        - $ref: '#/components/parameters/AcceptLanguage'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CourtCreateRequest'
+            example:
+              name: Beirut Court of Appeal
+              districtId: 1
+      responses:
+        '201':
+          description: Court added.
+          headers:
+            Location:
+              schema:
+                type: string
+              example: /api/v1/lookups/courts/9
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Court'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenPaOrAdmin'
+        '409':
+          $ref: '#/components/responses/NameTaken'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+
+  /lookups/courts/{id}:
+    parameters:
+      - $ref: '#/components/parameters/CourtId'
+      - $ref: '#/components/parameters/AcceptLanguage'
+    patch:
+      tags: [Lookups]
+      operationId: updateCourt
+      summary: Edit a court
+      description: >
+        PA and Admin only (FR-095). Send only the fields that change.
+        There is no delete, because proceedings point to courts.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CourtUpdateRequest'
+            example:
+              districtId: 2
+      responses:
+        '200':
+          description: The updated court.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Court'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenPaOrAdmin'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/NameTaken'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+
+  /lookups/lawyers:
+    get:
+      tags: [Lookups]
+      operationId: listLawyers
+      summary: List active lawyers
+      description: >
+        PA and Admin only. Active users with role LAWYER, for the assign dropdown and the
+        lawyer filters (FR-045, FR-094).
+      parameters:
+        - $ref: '#/components/parameters/AcceptLanguage'
+      responses:
+        '200':
+          description: Active lawyers, by name. Not paged.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/UserRef'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenPaOrAdmin'
+
+  # -------------------------------------------------------------- Documents
+  /clients/{id}/documents:
+    parameters:
+      - $ref: '#/components/parameters/ClientId'
+      - $ref: '#/components/parameters/AcceptLanguage'
+    get:
+      tags: [Documents]
+      operationId: listClientDocuments
+      summary: List a client's documents
+      description: Open to every user (FR-023, FR-012).
+      parameters:
+        - $ref: '#/components/parameters/Q'
+        - $ref: '#/components/parameters/DocumentCategoryFilter'
+        - $ref: '#/components/parameters/UploadedFrom'
+        - $ref: '#/components/parameters/UploadedTo'
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+        - $ref: '#/components/parameters/DocumentSort'
+      responses:
+        '200':
+          $ref: '#/components/responses/DocumentListOk'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenNetwork'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    post:
+      tags: [Documents]
+      operationId: uploadClientDocument
+      summary: Upload a client document
+      description: Needs write access (FR-075).
+      requestBody:
+        $ref: '#/components/requestBodies/DocumentUpload'
+      responses:
+        '201':
+          $ref: '#/components/responses/DocumentCreated'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenWrite'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '413':
+          $ref: '#/components/responses/FileTooLarge'
+        '415':
+          $ref: '#/components/responses/FileTypeNotAllowed'
+        '422':
+          $ref: '#/components/responses/DocumentValidationFailed'
+
+  /companies/{id}/documents:
+    parameters:
+      - $ref: '#/components/parameters/CompanyId'
+      - $ref: '#/components/parameters/AcceptLanguage'
+    get:
+      tags: [Documents]
+      operationId: listCompanyDocuments
+      summary: List a company's documents
+      description: Open to every user (FR-033, FR-012).
+      parameters:
+        - $ref: '#/components/parameters/Q'
+        - $ref: '#/components/parameters/DocumentCategoryFilter'
+        - $ref: '#/components/parameters/UploadedFrom'
+        - $ref: '#/components/parameters/UploadedTo'
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+        - $ref: '#/components/parameters/DocumentSort'
+      responses:
+        '200':
+          $ref: '#/components/responses/DocumentListOk'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenNetwork'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    post:
+      tags: [Documents]
+      operationId: uploadCompanyDocument
+      summary: Upload a company document
+      description: Needs write access (FR-076).
+      requestBody:
+        $ref: '#/components/requestBodies/DocumentUpload'
+      responses:
+        '201':
+          $ref: '#/components/responses/DocumentCreated'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenWrite'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '413':
+          $ref: '#/components/responses/FileTooLarge'
+        '415':
+          $ref: '#/components/responses/FileTypeNotAllowed'
+        '422':
+          $ref: '#/components/responses/DocumentValidationFailed'
+
+  /cases/{id}/documents:
+    parameters:
+      - $ref: '#/components/parameters/CaseId'
+      - $ref: '#/components/parameters/AcceptLanguage'
+    get:
+      tags: [Documents]
+      operationId: listCaseDocuments
+      summary: List a case's documents
+      description: >
+        One list for the whole case, not per proceeding (FR-077). Follows the
+        case's scope: a lawyer gets 404 for a case not assigned to them.
+      parameters:
+        - $ref: '#/components/parameters/Q'
+        - $ref: '#/components/parameters/DocumentCategoryFilter'
+        - $ref: '#/components/parameters/UploadedFrom'
+        - $ref: '#/components/parameters/UploadedTo'
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+        - $ref: '#/components/parameters/DocumentSort'
+      responses:
+        '200':
+          $ref: '#/components/responses/DocumentListOk'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenNetwork'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    post:
+      tags: [Documents]
+      operationId: uploadCaseDocument
+      summary: Upload a case document
+      description: Needs write access (FR-077).
+      requestBody:
+        $ref: '#/components/requestBodies/DocumentUpload'
+      responses:
+        '201':
+          $ref: '#/components/responses/DocumentCreated'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenWrite'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '413':
+          $ref: '#/components/responses/FileTooLarge'
+        '415':
+          $ref: '#/components/responses/FileTypeNotAllowed'
+        '422':
+          $ref: '#/components/responses/DocumentValidationFailed'
+
+  /documents/{id}:
+    parameters:
+      - $ref: '#/components/parameters/DocumentId'
+      - $ref: '#/components/parameters/AcceptLanguage'
+
+    get:
+      tags: [Documents]
+      operationId: getDocument
+      summary: Get a document's details
+      responses:
+        '200':
+          description: The document details.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Document'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenNetwork'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+    patch:
+      tags: [Documents]
+      operationId: updateDocument
+      summary: Edit a document's details
+      description: >
+        Change the category, description or file name. To replace the file itself,
+        upload a new one. Needs write access.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DocumentUpdateRequest'
+            example:
+              description: Signed lease, 2024 (stamped copy)
+      responses:
+        '200':
+          description: The updated document details.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Document'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenWrite'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+
+    delete:
+      tags: [Documents]
+      operationId: deleteDocument
+      summary: Delete a document
+      description: >
+        Removes the record and the stored file. Counts as an edit, so it needs write
+        access (FR-093).
+      responses:
+        '204':
+          description: Document deleted.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenWrite'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /documents/{id}/download:
+    parameters:
+      - $ref: '#/components/parameters/DocumentId'
+      - $ref: '#/components/parameters/AcceptLanguage'
+    get:
+      tags: [Documents]
+      operationId: downloadDocument
+      summary: Download a document
+      description: >
+        Streams the file. Read-only users may download too (FR-079, FR-080).
+        Add `inline=true` to open a PDF or image in the browser instead of saving it.
+      parameters:
+        - name: inline
+          in: query
+          schema:
+            type: boolean
+            default: false
+      responses:
+        '200':
+          description: The file, with its stored content type.
+          headers:
+            Content-Disposition:
+              description: >
+                `attachment` (or `inline`) with the original file name, encoded so that
+                Arabic names keep their letters.
+              schema:
+                type: string
+              example: attachment; filename*=UTF-8''lease-contract.pdf
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenNetwork'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  # -------------------------------------------------------------- Dashboard
+  /dashboard/summary:
+    get:
+      tags: [Dashboard]
+      operationId: getDashboardSummary
+      summary: Get the module summary cards
+      description: |
+        One card per module the user can open (FR-014). The UI turns `module` into a link
+        to that module (FR-015).
+
+        - Client and company counts cover all records (FR-012).
+        - Case counts cover only the cases the user may see. Each case counts once,
+          whatever its number of proceedings.
+        - The `users` card is for the PA only.
+      parameters:
+        - $ref: '#/components/parameters/AcceptLanguage'
+      responses:
+        '200':
+          description: The summary cards.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DashboardSummary'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenNetwork'
+
+  /dashboard/upcoming-hearings:
+    get:
+      tags: [Dashboard]
+      operationId: getUpcomingHearings
+      summary: Get upcoming hearings, grouped by day
+      description: |
+        Sessions from now to now + `days`, grouped by day (FR-016, FR-017, FR-073).
+        Days with no hearings are left out.
+
+        - Lawyers see hearings on their assigned cases only.
+        - PA and Admin see hearings on all cases, and may filter by lawyer (FR-094).
+      parameters:
+        - $ref: '#/components/parameters/AcceptLanguage'
+        - name: days
+          in: query
+          description: How many days ahead to look.
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 60
+            default: 14
+        - name: lawyerId
+          in: query
+          description: PA and Admin only. Ignored for lawyers.
+          schema:
+            type: integer
+      responses:
+        '200':
+          description: Upcoming hearings, grouped by day.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UpcomingHearings'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenNetwork'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+
+  /dashboard/cases-by-type:
+    get:
+      tags: [Dashboard]
+      operationId: getCasesByType
+      summary: Count new cases by type for a year
+      description: >
+        PA only (FR-018). Counts cases whose `caseOpening` falls in the year, grouped by
+        case type. Each case counts once, whatever its number of proceedings. Types with
+        no cases are left out.
+      parameters:
+        - $ref: '#/components/parameters/AcceptLanguage'
+        - name: year
+          in: query
+          description: Defaults to the current year.
+          schema:
+            type: integer
+            minimum: 2000
+            maximum: 2100
+          example: 2026
+      responses:
+        '200':
+          description: Case counts by type.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CasesByType'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenPaDashboard'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+
+  /dashboard/active-cases-by-lawyer:
+    get:
+      tags: [Dashboard]
+      operationId: getActiveCasesByLawyer
+      summary: Count active cases per lawyer
+      description: >
+        PA only (FR-019). Counts cases with `caseStatus = ACTIVE`, per assigned lawyer.
+        Each case counts once. Every active lawyer appears, even with 0 cases, so the PA
+        can see who has room for more work.
+      parameters:
+        - $ref: '#/components/parameters/AcceptLanguage'
+      responses:
+        '200':
+          description: Active case counts per lawyer.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ActiveCasesByLawyer'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenPaDashboard'
+
+components:
+  securitySchemes:
+    sessionCookie:
+      type: apiKey
+      in: cookie
+      name: LCMS_SESSION
+      description: >
+        Server session cookie set by `POST /auth/login`. It is HttpOnly,
+        Secure and SameSite=Strict. The session ends after 15 idle minutes
+        (NFR-008).
+
+  parameters:
+    UserId:
+      name: id
+      in: path
+      required: true
+      description: The staff account ID.
+      schema:
+        type: integer
+        format: int32
+        minimum: 1
+      example: 4
+    AcceptLanguage:
+      name: Accept-Language
+      in: header
+      required: false
+      description: Language for error messages (FR-089).
+      schema:
+        type: string
+        enum: [en, ar]
+        default: en
+    Page:
+      name: page
+      in: query
+      schema:
+        type: integer
+        minimum: 1
+        default: 1
+    PageSize:
+      name: pageSize
+      in: query
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 25
+
+    ClientId:
+      name: id
+      in: path
+      required: true
+      description: The client ID.
+      schema:
+        type: integer
+        format: int32
+        minimum: 1
+      example: 12
+    CompanyId:
+      name: id
+      in: path
+      required: true
+      description: The company ID.
+      schema:
+        type: integer
+        format: int32
+        minimum: 1
+      example: 21
+    ShareholderId:
+      name: id
+      in: path
+      required: true
+      description: The shareholder ID.
+      schema:
+        type: integer
+        format: int32
+        minimum: 1
+      example: 77
+    CaseId:
+      name: id
+      in: path
+      required: true
+      description: The case ID.
+      schema:
+        type: integer
+        format: int32
+        minimum: 1
+      example: 88
+    PartyId:
+      name: id
+      in: path
+      required: true
+      description: The party ID.
+      schema:
+        type: integer
+        format: int32
+        minimum: 1
+      example: 301
+    ProceedingId:
+      name: id
+      in: path
+      required: true
+      description: The proceeding ID.
+      schema:
+        type: integer
+        format: int32
+        minimum: 1
+      example: 152
+    SessionId:
+      name: id
+      in: path
+      required: true
+      description: The session ID.
+      schema:
+        type: integer
+        format: int32
+        minimum: 1
+      example: 501
+    DistrictId:
+      name: id
+      in: path
+      required: true
+      description: The district ID.
+      schema:
+        type: integer
+        format: int32
+        minimum: 1
+      example: 1
+    CourtId:
+      name: id
+      in: path
+      required: true
+      description: The court ID.
+      schema:
+        type: integer
+        format: int32
+        minimum: 1
+      example: 9
+    DocumentId:
+      name: id
+      in: path
+      required: true
+      description: The document ID.
+      schema:
+        type: integer
+        format: int32
+        minimum: 1
+      example: 9001
+    DocumentCategoryFilter:
+      name: documentCategory
+      in: query
+      schema:
+        $ref: '#/components/schemas/DocumentCategory'
+    UploadedFrom:
+      name: uploadedFrom
+      in: query
+      schema:
+        type: string
+        format: date
+    UploadedTo:
+      name: uploadedTo
+      in: query
+      schema:
+        type: string
+        format: date
+    DocumentSort:
+      name: sort
+      in: query
+      description: A leading `-` sorts descending.
+      schema:
+        type: string
+        enum: [uploadedAt, -uploadedAt, fileName, -fileName]
+        default: -uploadedAt
+    Q:
+      name: q
+      in: query
+      description: General search box text (FR-081).
+      schema:
+        type: string
+    CaseSort:
+      name: sort
+      in: query
+      description: A leading `-` sorts descending.
+      schema:
+        type: string
+        enum: [caseOpening, -caseOpening, caseSubject, -caseSubject]
+        default: -caseOpening
+    Confirm:
+      name: confirm
+      in: query
+      required: true
+      description: >
+        Must be `true`. The UI sends it only after the user confirms the delete
+        preview. Missing or false returns `400 CONFIRMATION_REQUIRED`.
+      schema:
+        type: boolean
+        enum: [true]
+  schemas:
+    # ------------------------------------------------------------- Users
+    Role:
+      type: string
+      description: PA = Principal Attorney, LAWYER = Associate Attorney, ADMIN = Legal Administrative Assistant (FR-001).
+      enum: [PA, LAWYER, ADMIN]
+
+    User:
+      type: object
+      required: [id, name, username, role, canWrite, canDelete, isActive, createdAt]
+      properties:
+        id:
+          type: integer
+          format: int32
+          example: 4
+        name:
+          type: string
+          example: Nadine Khoury
+        username:
+          type: string
+          example: nadine
+        role:
+          $ref: '#/components/schemas/Role'
+        canWrite:
+          type: boolean
+          description: Read-and-write access. Always true for PA and ADMIN.
+          example: true
+        canDelete:
+          type: boolean
+          description: Permission to delete clients, companies and cases. Always true for PA.
+          example: false
+        isActive:
+          type: boolean
+          example: true
+        createdAt:
+          type: string
+          format: date-time
+          example: '2026-12-01T10:00:00+02:00'
+
+    UserList:
+      type: object
+      required: [items, page, pageSize, totalCount]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/User'
+        page:
+          type: integer
+          example: 1
+        pageSize:
+          type: integer
+          example: 25
+        totalCount:
+          type: integer
+          example: 9
+
+    CreateUserRequest:
+      type: object
+      additionalProperties: false
+      required: [name, username, password, role]
+      properties:
+        name:
+          type: string
+          minLength: 1
+        username:
+          type: string
+          minLength: 1
+        password:
+          type: string
+          format: password
+          minLength: 8
+          writeOnly: true
+        role:
+          $ref: '#/components/schemas/Role'
+        canWrite:
+          type: boolean
+          default: false
+          description: Used for LAWYER only. Saved as true for PA and ADMIN.
+        canDelete:
+          type: boolean
+          default: false
+          description: Saved as true for PA.
+
+    UpdateUserRequest:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      description: Send only the fields that change.
+      properties:
+        name:
+          type: string
+          minLength: 1
+        role:
+          $ref: '#/components/schemas/Role'
+        canWrite:
+          type: boolean
+        canDelete:
+          type: boolean
+        isActive:
+          type: boolean
+
+    ResetPasswordRequest:
+      type: object
+      additionalProperties: false
+      required: [newPassword]
+      properties:
+        newPassword:
+          type: string
+          format: password
+          minLength: 8
+          writeOnly: true
+
+    UpdateUserResponse:
+      type: object
+      required: [user, unassignedCases]
+      properties:
+        user:
+          $ref: '#/components/schemas/User'
+        unassignedCases:
+          type: integer
+          description: >
+            Cases whose lawyer was cleared because the edit deactivated the user or changed
+            their role from LAWYER (FR-100). 0 when no cases were cleared.
+          example: 7
+
+    DeleteUserResponse:
+      type: object
+      required: [deactivated, unassignedCases]
+      properties:
+        deactivated:
+          type: boolean
+          example: true
+        unassignedCases:
+          type: integer
+          description: Number of cases whose lawyer assignment was cleared.
+          example: 7
+
+    # ------------------------------------------------------------ Shared
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code:
+              type: string
+              description: Stable error code for the UI.
+              example: VALIDATION_FAILED
+            message:
+              type: string
+              description: Message in the language from Accept-Language.
+              example: Some fields are not valid.
+            details:
+              type: array
+              items:
+                $ref: '#/components/schemas/ErrorDetail'
+
+    ErrorDetail:
+      type: object
+      required: [code]
+      properties:
+        field:
+          type: string
+          example: role
+        code:
+          type: string
+          example: INVALID_VALUE
+        message:
+          type: string
+          example: Role must be PA, LAWYER or ADMIN.
+        count:
+          type: integer
+          description: Number of related records, when the error is about them.
+        recordId:
+          type: integer
+          description: ID of the record the error points to, such as the open proceeding.
+
+    UserRef:
+      type: object
+      required: [id, name]
+      properties:
+        id:
+          type: integer
+          example: 2
+        name:
+          type: string
+          example: Maya Saad
+
+    EntityRef:
+      type: object
+      required: [id, name]
+      properties:
+        id:
+          type: integer
+        name:
+          type: string
+
+    AuditFields:
+      type: object
+      required: [createdAt, createdBy, updatedAt, updatedBy]
+      properties:
+        createdAt:
+          type: string
+          format: date-time
+          readOnly: true
+          example: '2026-12-15T10:02:00+02:00'
+        createdBy:
+          allOf:
+            - $ref: '#/components/schemas/UserRef'
+          readOnly: true
+        updatedAt:
+          type: string
+          format: date-time
+          readOnly: true
+          example: '2026-12-15T10:02:00+02:00'
+        updatedBy:
+          allOf:
+            - $ref: '#/components/schemas/UserRef'
+          readOnly: true
+
+    # ----------------------------------------------------------- Clients
+    ClientFields:
+      type: object
+      description: Writable client fields.
+      properties:
+        firstName:
+          type: string
+          minLength: 1
+          example: Rami
+        lastName:
+          type: string
+          minLength: 1
+          example: Haddad
+        dob:
+          type: string
+          format: date
+          nullable: true
+          description: Date of birth. Draft rule; cannot be in the future.
+          example: '1980-04-02'
+        job:
+          type: string
+          nullable: true
+          example: Engineer
+        phoneNumber1:
+          type: string
+          minLength: 1
+          example: '+961 3 123 456'
+        phoneNumber2:
+          type: string
+          nullable: true
+        email:
+          type: string
+          format: email
+          nullable: true
+          description: Unique when set.
+          example: rami.haddad@example.com
+        address1:
+          type: string
+          nullable: true
+          example: Hamra, Beirut
+        address2:
+          type: string
+          nullable: true
+        remarks:
+          type: string
+          nullable: true
+
+    ClientCreateRequest:
+      allOf:
+        - $ref: '#/components/schemas/ClientFields'
+        - type: object
+          required: [firstName, lastName, phoneNumber1]
+
+    ClientUpdateRequest:
+      allOf:
+        - $ref: '#/components/schemas/ClientFields'
+        - type: object
+          minProperties: 1
+      description: Send only the fields that change.
+
+    Client:
+      allOf:
+        - type: object
+          required: [id]
+          properties:
+            id:
+              type: integer
+              format: int32
+              readOnly: true
+              example: 12
+        - $ref: '#/components/schemas/ClientFields'
+        - type: object
+          required: [firstName, lastName, phoneNumber1]
+        - $ref: '#/components/schemas/AuditFields'
+
+    ClientListItem:
+      type: object
+      required: [id, fullName, phoneNumber1, caseCount, createdAt]
+      properties:
+        id:
+          type: integer
+          example: 12
+        fullName:
+          type: string
+          example: Rami Haddad
+        phoneNumber1:
+          type: string
+          example: '+961 3 123 456'
+        email:
+          type: string
+          nullable: true
+          example: rami.haddad@example.com
+        job:
+          type: string
+          nullable: true
+          example: Engineer
+        caseCount:
+          type: integer
+          description: Counts only cases the user may see.
+          example: 2
+        createdAt:
+          type: string
+          format: date-time
+          example: '2026-12-15T10:02:00+02:00'
+
+    ClientList:
+      type: object
+      required: [items, page, pageSize, totalCount]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/ClientListItem'
+        page:
+          type: integer
+        pageSize:
+          type: integer
+        totalCount:
+          type: integer
+
+    ClientDeletePreview:
+      type: object
+      required: [clientId, canDelete, linkedCases, willDelete]
+      properties:
+        clientId:
+          type: integer
+          example: 12
+        canDelete:
+          type: boolean
+          description: False when the client has linked cases.
+          example: true
+        linkedCases:
+          type: integer
+          example: 0
+        willDelete:
+          type: object
+          required: [documents]
+          properties:
+            documents:
+              type: integer
+              example: 5
+
+    ClientDeleteResponse:
+      type: object
+      required: [deleted]
+      properties:
+        deleted:
+          type: object
+          required: [documents]
+          properties:
+            documents:
+              type: integer
+              example: 5
+
+    # --------------------------------------------------------- Companies
+    CompanyType:
+      type: string
+      description: FR-097.
+      enum:
+        - SAL
+        - SARL
+        - GENERAL_PARTNERSHIP
+        - LIMITED_PARTNERSHIP
+        - PARTNERSHIP_LIMITED_BY_SHARES
+        - HOLDING
+        - OFFSHORE
+        - SOLE_PROPRIETORSHIP
+        - CIVIL_COMPANY
+        - FOREIGN_BRANCH
+        - OTHER
+
+    CompanyStatus:
+      type: string
+      description: FR-098.
+      enum: [ACTIVE, SUSPENDED, UNDER_LIQUIDATION, DISSOLVED, STRUCK_OFF]
+    CompanyFields:
+      type: object
+      description: Writable company fields.
+      properties:
+        companyName:
+          type: string
+          minLength: 1
+          example: Cedar Trading SARL
+        additionalName:
+          type: string
+          maxLength: 255
+          nullable: true
+        address:
+          type: string
+          nullable: true
+          example: Achrafieh, Beirut
+        type:
+          $ref: '#/components/schemas/CompanyType'
+        status:
+          allOf:
+            - $ref: '#/components/schemas/CompanyStatus'
+          nullable: true
+        commercialRegistryNumber:
+          type: string
+          minLength: 1
+          description: Unique.
+          example: 2015/12345
+        financialNumber:
+          type: string
+          nullable: true
+          example: '3344556'
+        registrationPlace:
+          type: string
+          nullable: true
+          example: Beirut
+        dateOfEstablishment:
+          type: string
+          format: date
+          nullable: true
+          example: '2015-06-01'
+        companyDuration:
+          type: string
+          nullable: true
+          example: 99 years
+        mainActivity:
+          type: string
+          nullable: true
+          example: Import and export
+        capital:
+          type: number
+          minimum: 0
+          nullable: true
+          example: 30000000
+        signatureAuthority:
+          type: string
+          nullable: true
+          example: Manager alone
+        companyLawyer:
+          type: string
+          nullable: true
+        notes:
+          type: string
+          nullable: true
+
+    CompanyCreateRequest:
+      allOf:
+        - $ref: '#/components/schemas/CompanyFields'
+        - type: object
+          required: [companyName, type, commercialRegistryNumber]
+          properties:
+            shareholders:
+              type: array
+              description: Optional. Saved in the same transaction as the company.
+              items:
+                $ref: '#/components/schemas/ShareholderCreateRequest'
+
+    CompanyUpdateRequest:
+      allOf:
+        - $ref: '#/components/schemas/CompanyFields'
+        - type: object
+          minProperties: 1
+      description: Company fields only. Send only the fields that change.
+
+    Company:
+      allOf:
+        - type: object
+          required: [id]
+          properties:
+            id:
+              type: integer
+              format: int32
+              readOnly: true
+              example: 21
+        - $ref: '#/components/schemas/CompanyFields'
+        - type: object
+          required: [companyName, type, commercialRegistryNumber, shareholders]
+          properties:
+            shareholders:
+              type: array
+              readOnly: true
+              items:
+                $ref: '#/components/schemas/Shareholder'
+        - $ref: '#/components/schemas/AuditFields'
+
+    CompanyListItem:
+      type: object
+      required: [id, companyName, type, commercialRegistryNumber, caseCount]
+      properties:
+        id:
+          type: integer
+          example: 21
+        companyName:
+          type: string
+          example: Cedar Trading SARL
+        additionalName:
+          type: string
+          nullable: true
+        type:
+          $ref: '#/components/schemas/CompanyType'
+        status:
+          allOf:
+            - $ref: '#/components/schemas/CompanyStatus'
+          nullable: true
+        commercialRegistryNumber:
+          type: string
+          example: 2015/12345
+        registrationPlace:
+          type: string
+          nullable: true
+          example: Beirut
+        caseCount:
+          type: integer
+          description: Counts only cases the user may see.
+          example: 1
+
+    CompanyList:
+      type: object
+      required: [items, page, pageSize, totalCount]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/CompanyListItem'
+        page:
+          type: integer
+        pageSize:
+          type: integer
+        totalCount:
+          type: integer
+
+    CompanyDeletePreview:
+      type: object
+      required: [companyId, canDelete, linkedCases, willDelete]
+      properties:
+        companyId:
+          type: integer
+          example: 21
+        canDelete:
+          type: boolean
+          description: False when the company has linked cases.
+          example: true
+        linkedCases:
+          type: integer
+          example: 0
+        willDelete:
+          type: object
+          required: [shareholders, documents]
+          properties:
+            shareholders:
+              type: integer
+              example: 3
+            documents:
+              type: integer
+              example: 4
+
+    CompanyDeleteResponse:
+      type: object
+      required: [deleted]
+      properties:
+        deleted:
+          type: object
+          required: [shareholders, documents]
+          properties:
+            shareholders:
+              type: integer
+              example: 3
+            documents:
+              type: integer
+              example: 4
+
+    # ------------------------------------------------------ Shareholders
+    ShareholderFields:
+      type: object
+      description: Writable shareholder fields.
+      properties:
+        personName:
+          type: string
+          minLength: 1
+          example: Rami Haddad
+        phoneNumber:
+          type: string
+          nullable: true
+          example: '+961 3 123 456'
+        numberOfShares:
+          type: integer
+          minimum: 0
+          nullable: true
+          example: 600
+
+    ShareholderCreateRequest:
+      allOf:
+        - $ref: '#/components/schemas/ShareholderFields'
+        - type: object
+          required: [personName]
+
+    ShareholderUpdateRequest:
+      allOf:
+        - $ref: '#/components/schemas/ShareholderFields'
+        - type: object
+          minProperties: 1
+      description: Send only the fields that change.
+
+    Shareholder:
+      allOf:
+        - type: object
+          required: [id, companyId]
+          properties:
+            id:
+              type: integer
+              format: int32
+              readOnly: true
+              example: 77
+            companyId:
+              type: integer
+              format: int32
+              readOnly: true
+              example: 21
+        - $ref: '#/components/schemas/ShareholderFields'
+        - type: object
+          required: [personName]
+
+    # -------------------------------------------------- Cases and parties
+    CaseType:
+      type: string
+      description: FR-040.
+      enum:
+        - CIVIL
+        - CRIMINAL
+        - COMMERCIAL
+        - SHARIA
+        - ADMINISTRATIVE
+        - PERSONAL_STATUS
+        - CONSTITUTIONAL
+        - CUSTOMS
+        - FINANCIAL
+        - LABOR
+        - ENFORCEMENT
+        - ARBITRATION
+        - MISCELLANEOUS
+
+    CaseStatus:
+      type: string
+      description: Derived from the proceedings (FR-042). Read-only.
+      enum: [ACTIVE, PAUSED, CLOSED]
+    Standing:
+      type: string
+      description: FR-044.
+      enum: [PLAINTIFF, DEFENDANT, OPPOSING_PARTY]
+    CourtDegree:
+      type: string
+      description: FR-055.
+      enum: [FIRST_INSTANCE, APPEAL, CASSATION, STATE_COUNCIL]
+    ProceedingStatus:
+      type: string
+      description: FR-058.
+      enum: [NEW, IN_PROGRESS, PENDING, FROZEN, CLOSED, RESOLVED]
+    CaseListItem:
+      type: object
+      description: Same shape as the items of `GET /cases`.
+      required: [id, caseSubject, caseType, caseStatus, standing, caseOpening]
+      properties:
+        id:
+          type: integer
+          example: 88
+        caseSubject:
+          type: string
+          example: Unpaid lease
+        caseType:
+          $ref: '#/components/schemas/CaseType'
+        caseStatus:
+          $ref: '#/components/schemas/CaseStatus'
+        standing:
+          $ref: '#/components/schemas/Standing'
+        caseOpening:
+          type: string
+          format: date
+          example: '2026-12-01'
+        caseClosing:
+          type: string
+          format: date
+          nullable: true
+        client:
+          allOf:
+            - $ref: '#/components/schemas/EntityRef'
+          nullable: true
+        company:
+          allOf:
+            - $ref: '#/components/schemas/EntityRef'
+          nullable: true
+        assignedLawyer:
+          allOf:
+            - $ref: '#/components/schemas/UserRef'
+          nullable: true
+        latestProceeding:
+          type: object
+          description: The case's open proceeding. If none is open, the newest one.
+          required: [id, proceedingStatus]
+          properties:
+            id:
+              type: integer
+              example: 140
+            officialCaseNumber:
+              type: string
+              nullable: true
+            courtName:
+              type: string
+              nullable: true
+            courtDegree:
+              allOf:
+                - $ref: '#/components/schemas/CourtDegree'
+              nullable: true
+            proceedingStatus:
+              $ref: '#/components/schemas/ProceedingStatus'
+
+    CaseList:
+      type: object
+      required: [items, page, pageSize, totalCount]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/CaseListItem'
+        page:
+          type: integer
+        pageSize:
+          type: integer
+        totalCount:
+          type: integer
+
+    TransitionType:
+      type: string
+      description: FR-063. Only the initial proceeding uses INITIAL_FILING.
+      enum: [INITIAL_FILING, COURT_TRANSFER, APPEAL, CASSATION, REMAND, OTHER]
+
+    ProceedingStatusGroup:
+      type: string
+      description: >
+        FR-059. NEW, IN_PROGRESS and PENDING are ACTIVE; FROZEN is PAUSED;
+        CLOSED and RESOLVED are CLOSED.
+      enum: [ACTIVE, PAUSED, CLOSED]
+
+    CaseFields:
+      type: object
+      description: Writable case fields shared by create and update.
+      properties:
+        caseSubject:
+          type: string
+          minLength: 1
+          example: Unpaid lease
+        caseType:
+          $ref: '#/components/schemas/CaseType'
+        standing:
+          $ref: '#/components/schemas/Standing'
+        caseOpening:
+          type: string
+          format: date
+          example: '2026-12-01'
+        clientId:
+          type: integer
+          nullable: true
+          description: Set exactly one of clientId or companyId (CK_Cases_ClientOrCompany).
+          example: 12
+        companyId:
+          type: integer
+          nullable: true
+          description: Set exactly one of clientId or companyId (CK_Cases_ClientOrCompany).
+        poaNumber:
+          type: string
+          nullable: true
+          description: Power of Attorney Number (FR-039).
+          example: 1234/2026
+        poaNature:
+          type: string
+          nullable: true
+          example: General
+        caseDescription:
+          type: string
+          nullable: true
+        remarks:
+          type: string
+          nullable: true
+
+    InitialProceedingInput:
+      type: object
+      description: >
+        Court information from the case creation form (FR-037, FR-052). Court fields may
+        stay blank until the court assigns them (FR-054).
+      required: [proceedingStatus]
+      properties:
+        officialCaseNumber:
+          type: string
+          nullable: true
+        courtId:
+          type: integer
+          nullable: true
+          example: 7
+        courtDegree:
+          allOf:
+            - $ref: '#/components/schemas/CourtDegree'
+          nullable: true
+        judgeName:
+          type: string
+          nullable: true
+        judgeRoom:
+          type: string
+          nullable: true
+        proceedingStatus:
+          $ref: '#/components/schemas/ProceedingStatus'
+        proceedingOpening:
+          type: string
+          format: date
+          description: Defaults to caseOpening.
+        proceedingClosing:
+          type: string
+          format: date
+          nullable: true
+          description: >
+            Required when the status is CLOSED or RESOLVED, and not before the opening
+            date (FR-058).
+
+    CaseCreateRequest:
+      allOf:
+        - $ref: '#/components/schemas/CaseFields'
+        - type: object
+          required: [caseSubject, caseType, standing, caseOpening, initialProceeding]
+          properties:
+            assignedLawyerId:
+              type: integer
+              nullable: true
+              description: PA only. Ignored for lawyers; refused for Admin (FR-045).
+              example: 4
+            initialProceeding:
+              $ref: '#/components/schemas/InitialProceedingInput'
+            parties:
+              type: array
+              description: Optional. Saved in the same transaction as the case.
+              items:
+                $ref: '#/components/schemas/PartyCreateRequest'
+
+    CaseUpdateRequest:
+      allOf:
+        - $ref: '#/components/schemas/CaseFields'
+        - type: object
+          minProperties: 1
+      description: >
+        Send only the fields that change. caseStatus, caseClosing and assignedLawyerId
+        are refused with 422 READ_ONLY_FIELD.
+
+    ProceedingSummary:
+      type: object
+      description: One proceeding in the case history (FR-068).
+      required: [id, transitionType, proceedingStatus, statusGroup, proceedingOpening]
+      properties:
+        id:
+          type: integer
+          example: 140
+        transitionType:
+          $ref: '#/components/schemas/TransitionType'
+        courtName:
+          type: string
+          nullable: true
+        courtDegree:
+          allOf:
+            - $ref: '#/components/schemas/CourtDegree'
+          nullable: true
+        officialCaseNumber:
+          type: string
+          nullable: true
+        proceedingStatus:
+          $ref: '#/components/schemas/ProceedingStatus'
+        statusGroup:
+          $ref: '#/components/schemas/ProceedingStatusGroup'
+        proceedingOpening:
+          type: string
+          format: date
+          example: '2026-12-01'
+        proceedingClosing:
+          type: string
+          format: date
+          nullable: true
+
+    Case:
+      allOf:
+        - type: object
+          required:
+            - id
+            - caseSubject
+            - caseType
+            - standing
+            - caseStatus
+            - caseOpening
+            - parties
+            - proceedings
+            - counts
+          properties:
+            id:
+              type: integer
+              format: int32
+              readOnly: true
+              example: 88
+            caseSubject:
+              type: string
+              example: Unpaid lease
+            caseType:
+              $ref: '#/components/schemas/CaseType'
+            standing:
+              $ref: '#/components/schemas/Standing'
+            caseStatus:
+              allOf:
+                - $ref: '#/components/schemas/CaseStatus'
+              readOnly: true
+            caseOpening:
+              type: string
+              format: date
+              example: '2026-12-01'
+            caseClosing:
+              type: string
+              format: date
+              nullable: true
+              readOnly: true
+              description: Latest proceeding closing date while the case is CLOSED (FR-041).
+            client:
+              allOf:
+                - $ref: '#/components/schemas/EntityRef'
+              nullable: true
+            company:
+              allOf:
+                - $ref: '#/components/schemas/EntityRef'
+              nullable: true
+            assignedLawyer:
+              allOf:
+                - $ref: '#/components/schemas/UserRef'
+              nullable: true
+            poaNumber:
+              type: string
+              nullable: true
+              example: 1234/2026
+            poaNature:
+              type: string
+              nullable: true
+              example: General
+            caseDescription:
+              type: string
+              nullable: true
+            remarks:
+              type: string
+              nullable: true
+            parties:
+              type: array
+              items:
+                $ref: '#/components/schemas/Party'
+            proceedings:
+              type: array
+              description: Oldest first by proceedingOpening (FR-068, FR-062).
+              items:
+                $ref: '#/components/schemas/ProceedingSummary'
+            counts:
+              type: object
+              required: [documents, sessions]
+              properties:
+                documents:
+                  type: integer
+                  example: 0
+                sessions:
+                  type: integer
+                  example: 0
+        - $ref: '#/components/schemas/AuditFields'
+
+    AssignLawyerRequest:
+      type: object
+      additionalProperties: false
+      required: [lawyerId]
+      properties:
+        lawyerId:
+          type: integer
+          nullable: true
+          description: An active lawyer's user ID. null removes the assignment.
+          example: 5
+
+    CaseDeleteCounts:
+      type: object
+      required: [proceedings, sessions, parties, documents]
+      properties:
+        proceedings:
+          type: integer
+          example: 3
+        sessions:
+          type: integer
+          example: 12
+        parties:
+          type: integer
+          example: 2
+        documents:
+          type: integer
+          example: 9
+
+    CaseDeletePreview:
+      type: object
+      required: [caseId, willDelete]
+      properties:
+        caseId:
+          type: integer
+          example: 88
+        willDelete:
+          $ref: '#/components/schemas/CaseDeleteCounts'
+
+    CaseDeleteResponse:
+      type: object
+      required: [deleted]
+      properties:
+        deleted:
+          $ref: '#/components/schemas/CaseDeleteCounts'
+
+    PartyFields:
+      type: object
+      description: Writable party fields.
+      properties:
+        name:
+          type: string
+          minLength: 1
+          example: Karim Nassar
+        standing:
+          $ref: '#/components/schemas/Standing'
+        remarks:
+          type: string
+          nullable: true
+          example: Tenant
+
+    PartyCreateRequest:
+      allOf:
+        - $ref: '#/components/schemas/PartyFields'
+        - type: object
+          required: [name, standing]
+
+    PartyUpdateRequest:
+      allOf:
+        - $ref: '#/components/schemas/PartyFields'
+        - type: object
+          minProperties: 1
+      description: Send only the fields that change.
+
+    Party:
+      allOf:
+        - type: object
+          required: [id, caseId]
+          properties:
+            id:
+              type: integer
+              format: int32
+              readOnly: true
+              example: 301
+            caseId:
+              type: integer
+              format: int32
+              readOnly: true
+              example: 88
+        - $ref: '#/components/schemas/PartyFields'
+        - type: object
+          required: [name, standing]
+
+    # --------------------------------------------- Proceedings and sessions
+    CourtRef:
+      type: object
+      required: [id, name]
+      properties:
+        id:
+          type: integer
+          example: 9
+        name:
+          type: string
+          example: Beirut Court of Appeal
+        districtName:
+          type: string
+          example: Beirut
+
+    ProceedingFields:
+      type: object
+      description: Writable proceeding fields shared by create and update.
+      properties:
+        transitionType:
+          $ref: '#/components/schemas/TransitionType'
+        transitionReason:
+          type: string
+          nullable: true
+          example: Appeal against the first-instance ruling
+        officialCaseNumber:
+          type: string
+          nullable: true
+          description: May stay blank until the court assigns it (FR-054).
+          example: 567/2027
+        courtId:
+          type: integer
+          nullable: true
+          example: 9
+        courtDegree:
+          allOf:
+            - $ref: '#/components/schemas/CourtDegree'
+          nullable: true
+        judgeName:
+          type: string
+          nullable: true
+        judgeRoom:
+          type: string
+          nullable: true
+        proceedingStatus:
+          $ref: '#/components/schemas/ProceedingStatus'
+        proceedingOpening:
+          type: string
+          format: date
+          example: '2027-01-10'
+        proceedingClosing:
+          type: string
+          format: date
+          nullable: true
+          description: >
+            Required when the status is CLOSED or RESOLVED, and not before the opening
+            date (FR-058). Draft rule: refused for any other status.
+        outcome:
+          type: string
+          nullable: true
+        remarks:
+          type: string
+          nullable: true
+
+    CloseProceedingInput:
+      type: object
+      description: >
+        Closes the case's open proceeding during a court move (FR-065, FR-096). Same
+        date rules as PATCH /proceedings/{id}.
+      required: [id, proceedingStatus, proceedingClosing]
+      properties:
+        id:
+          type: integer
+          description: The case's open proceeding. Any other ID returns 422 NOT_OPEN_PROCEEDING.
+          example: 140
+        proceedingStatus:
+          type: string
+          enum: [CLOSED, RESOLVED]
+          description: Must close the proceeding.
+          example: RESOLVED
+        proceedingClosing:
+          type: string
+          format: date
+          description: Not before the proceeding's opening date (FR-058).
+          example: '2027-01-05'
+        outcome:
+          type: string
+          nullable: true
+          example: Ruling for the defendant
+
+    ProceedingCreateRequest:
+      allOf:
+        - $ref: '#/components/schemas/ProceedingFields'
+        - type: object
+          required: [transitionType, proceedingStatus, proceedingOpening]
+          properties:
+            closeProceeding:
+              $ref: '#/components/schemas/CloseProceedingInput'
+
+    ProceedingUpdateRequest:
+      allOf:
+        - $ref: '#/components/schemas/ProceedingFields'
+        - type: object
+          minProperties: 1
+      description: Send only the fields that change.
+
+    Proceeding:
+      allOf:
+        - type: object
+          required:
+            - id
+            - caseId
+            - transitionType
+            - proceedingStatus
+            - statusGroup
+            - proceedingOpening
+            - sessionCount
+          properties:
+            id:
+              type: integer
+              format: int32
+              readOnly: true
+              example: 152
+            caseId:
+              type: integer
+              format: int32
+              readOnly: true
+              example: 88
+            transitionType:
+              $ref: '#/components/schemas/TransitionType'
+            transitionReason:
+              type: string
+              nullable: true
+              example: Appeal against the first-instance ruling
+            officialCaseNumber:
+              type: string
+              nullable: true
+              example: 567/2027
+            court:
+              allOf:
+                - $ref: '#/components/schemas/CourtRef'
+              nullable: true
+            courtDegree:
+              allOf:
+                - $ref: '#/components/schemas/CourtDegree'
+              nullable: true
+            judgeName:
+              type: string
+              nullable: true
+            judgeRoom:
+              type: string
+              nullable: true
+            proceedingStatus:
+              $ref: '#/components/schemas/ProceedingStatus'
+            statusGroup:
+              allOf:
+                - $ref: '#/components/schemas/ProceedingStatusGroup'
+              readOnly: true
+            proceedingOpening:
+              type: string
+              format: date
+              example: '2027-01-10'
+            proceedingClosing:
+              type: string
+              format: date
+              nullable: true
+            outcome:
+              type: string
+              nullable: true
+            remarks:
+              type: string
+              nullable: true
+            sessionCount:
+              type: integer
+              readOnly: true
+              example: 1
+        - $ref: '#/components/schemas/AuditFields'
+
+    CaseStatusUpdate:
+      type: object
+      description: The case's status and closing date after the change (FR-041, FR-042).
+      required: [id, caseStatus]
+      properties:
+        id:
+          type: integer
+          example: 88
+        caseStatus:
+          $ref: '#/components/schemas/CaseStatus'
+        caseClosing:
+          type: string
+          format: date
+          nullable: true
+
+    ProceedingCreateResponse:
+      type: object
+      required: [proceeding, closedProceeding, case]
+      properties:
+        proceeding:
+          $ref: '#/components/schemas/Proceeding'
+        closedProceeding:
+          allOf:
+            - $ref: '#/components/schemas/Proceeding'
+          nullable: true
+          description: The proceeding closed by closeProceeding, or null.
+        case:
+          $ref: '#/components/schemas/CaseStatusUpdate'
+
+    ProceedingUpdateResponse:
+      type: object
+      required: [proceeding, case]
+      properties:
+        proceeding:
+          $ref: '#/components/schemas/Proceeding'
+        case:
+          $ref: '#/components/schemas/CaseStatusUpdate'
+
+    LocalDateTime:
+      type: string
+      description: >
+        Local date and time in the firm's time zone (Asia/Beirut), with no offset.
+      pattern: '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?$'
+      example: '2026-12-17T09:30:00'
+
+    SessionFields:
+      type: object
+      description: Writable session fields.
+      properties:
+        sessionDate:
+          $ref: '#/components/schemas/LocalDateTime'
+        summary:
+          type: string
+          nullable: true
+          description: What happened at the session (FR-072).
+
+    SessionCreateRequest:
+      allOf:
+        - $ref: '#/components/schemas/SessionFields'
+        - type: object
+          required: [sessionDate]
+
+    SessionUpdateRequest:
+      allOf:
+        - $ref: '#/components/schemas/SessionFields'
+        - type: object
+          minProperties: 1
+      description: Send only the fields that change.
+
+    Session:
+      allOf:
+        - type: object
+          required: [id, proceedingId, caseId, proceeding]
+          properties:
+            id:
+              type: integer
+              format: int32
+              readOnly: true
+              example: 501
+            proceedingId:
+              type: integer
+              format: int32
+              readOnly: true
+              example: 140
+            caseId:
+              type: integer
+              format: int32
+              readOnly: true
+              example: 88
+            proceeding:
+              type: object
+              readOnly: true
+              description: Helper fields from the session's proceeding.
+              properties:
+                officialCaseNumber:
+                  type: string
+                  nullable: true
+                  example: 1234/2026
+                courtName:
+                  type: string
+                  nullable: true
+                courtDegree:
+                  allOf:
+                    - $ref: '#/components/schemas/CourtDegree'
+                  nullable: true
+        - $ref: '#/components/schemas/SessionFields'
+        - type: object
+          required: [sessionDate]
+
+    CalendarSession:
+      allOf:
+        - $ref: '#/components/schemas/Session'
+        - type: object
+          required: [caseSubject, clientOrCompanyName]
+          properties:
+            caseSubject:
+              type: string
+              example: Unpaid lease
+            clientOrCompanyName:
+              type: string
+              example: Rami Haddad
+            assignedLawyer:
+              allOf:
+                - $ref: '#/components/schemas/UserRef'
+              nullable: true
+
+    SessionList:
+      type: object
+      required: [items, page, pageSize, totalCount]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Session'
+        page:
+          type: integer
+        pageSize:
+          type: integer
+        totalCount:
+          type: integer
+
+    # -------------------------------------------------------------------- Auth
+    LoginRequest:
+      type: object
+      additionalProperties: false
+      required: [username, password]
+      properties:
+        username:
+          type: string
+          minLength: 1
+        password:
+          type: string
+          format: password
+          minLength: 1
+          writeOnly: true
+
+    SessionUser:
+      type: object
+      description: The signed-in user. The password is never returned.
+      required: [id, name, username, role, canWrite, canDelete]
+      properties:
+        id:
+          type: integer
+          example: 4
+        name:
+          type: string
+          example: Nadine Khoury
+        username:
+          type: string
+          example: nadine
+        role:
+          $ref: '#/components/schemas/Role'
+        canWrite:
+          type: boolean
+          example: true
+        canDelete:
+          type: boolean
+          example: false
+
+    LoginResponse:
+      type: object
+      required: [user, sessionExpiresAt]
+      properties:
+        user:
+          $ref: '#/components/schemas/SessionUser'
+        sessionExpiresAt:
+          type: string
+          format: date-time
+          description: Moves forward with every request (15-minute idle timeout).
+          example: '2026-12-15T18:55:00+02:00'
+
+    Permissions:
+      type: object
+      description: Flags the UI uses to show or hide buttons and menu items.
+      required: [canWrite, canDelete, canManageUsers, canAssignLawyers, canSeePaDashboard, canManageCourts]
+      properties:
+        canWrite:
+          type: boolean
+          example: true
+        canDelete:
+          type: boolean
+          example: false
+        canManageUsers:
+          type: boolean
+          description: PA only.
+          example: false
+        canAssignLawyers:
+          type: boolean
+          description: PA only.
+          example: false
+        canSeePaDashboard:
+          type: boolean
+          description: PA only.
+          example: false
+        canManageCourts:
+          type: boolean
+          description: PA and Admin (FR-095).
+          example: false
+
+    MeResponse:
+      type: object
+      required: [user, permissions, sessionExpiresAt]
+      properties:
+        user:
+          $ref: '#/components/schemas/SessionUser'
+        permissions:
+          $ref: '#/components/schemas/Permissions'
+        sessionExpiresAt:
+          type: string
+          format: date-time
+          example: '2026-12-15T18:55:00+02:00'
+
+    ChangePasswordRequest:
+      type: object
+      additionalProperties: false
+      required: [currentPassword, newPassword]
+      properties:
+        currentPassword:
+          type: string
+          format: password
+          writeOnly: true
+        newPassword:
+          type: string
+          format: password
+          minLength: 8
+          writeOnly: true
+          description: Draft rule; at least 8 characters.
+
+    # ----------------------------------------------------------------- Lookups
+    EnumOption:
+      type: object
+      required: [code, en, ar]
+      properties:
+        code:
+          type: string
+          example: CIVIL
+        en:
+          type: string
+          example: Civil
+        ar:
+          type: string
+          example: مدني
+
+    ProceedingStatusOption:
+      allOf:
+        - $ref: '#/components/schemas/EnumOption'
+        - type: object
+          required: [group]
+          properties:
+            group:
+              $ref: '#/components/schemas/ProceedingStatusGroup'
+
+    EnumLists:
+      type: object
+      description: >
+        Every fixed list. Arabic labels not given in the FR are drafts. Company types,
+        company statuses and document categories follow FR-097 to FR-099.
+      required:
+        - caseTypes
+        - caseStatuses
+        - courtDegrees
+        - proceedingStatuses
+        - transitionTypes
+        - standings
+        - roles
+        - companyTypes
+        - companyStatuses
+        - documentCategories
+      properties:
+        caseTypes:
+          type: array
+          items:
+            $ref: '#/components/schemas/EnumOption'
+        caseStatuses:
+          type: array
+          items:
+            $ref: '#/components/schemas/EnumOption'
+        courtDegrees:
+          type: array
+          items:
+            $ref: '#/components/schemas/EnumOption'
+        proceedingStatuses:
+          type: array
+          items:
+            $ref: '#/components/schemas/ProceedingStatusOption'
+        transitionTypes:
+          type: array
+          items:
+            $ref: '#/components/schemas/EnumOption'
+        standings:
+          type: array
+          items:
+            $ref: '#/components/schemas/EnumOption'
+        roles:
+          type: array
+          items:
+            $ref: '#/components/schemas/EnumOption'
+        companyTypes:
+          type: array
+          items:
+            $ref: '#/components/schemas/EnumOption'
+        companyStatuses:
+          type: array
+          items:
+            $ref: '#/components/schemas/EnumOption'
+        documentCategories:
+          type: array
+          items:
+            $ref: '#/components/schemas/EnumOption'
+      example:
+        caseTypes:
+          - code: CIVIL
+            en: Civil
+            ar: مدني
+          - code: CRIMINAL
+            en: Criminal
+            ar: جزائي
+        caseStatuses:
+          - code: ACTIVE
+            en: Active
+            ar: ...
+        courtDegrees:
+          - code: FIRST_INSTANCE
+            en: Court of First Instance
+            ar: بداية
+        proceedingStatuses:
+          - code: FROZEN
+            en: Frozen
+            ar: ...
+            group: PAUSED
+        transitionTypes:
+          - code: APPEAL
+            en: Appeal
+            ar: ...
+        standings:
+          - code: PLAINTIFF
+            en: Plaintiff
+            ar: مدعي
+        roles:
+          - code: LAWYER
+            en: Associate Attorney
+            ar: ...
+        companyTypes:
+          - code: SARL
+            en: Limited liability company (SARL)
+            ar: شركة محدودة المسؤولية (ش.م.م)
+        companyStatuses:
+          - code: UNDER_LIQUIDATION
+            en: Under liquidation
+            ar: قيد التصفية
+        documentCategories:
+          - code: POWER_OF_ATTORNEY
+            en: Power of attorney
+            ar: وكالة
+
+    District:
+      type: object
+      required: [id, name]
+      properties:
+        id:
+          type: integer
+          example: 1
+        name:
+          type: string
+          description: Unique.
+          example: Beirut
+
+    DistrictRequest:
+      type: object
+      additionalProperties: false
+      required: [name]
+      properties:
+        name:
+          type: string
+          minLength: 1
+          example: Mount Lebanon
+
+    Court:
+      type: object
+      required: [id, name, districtId, districtName]
+      properties:
+        id:
+          type: integer
+          example: 9
+        name:
+          type: string
+          description: Unique.
+          example: Beirut Court of Appeal
+        districtId:
+          type: integer
+          example: 1
+        districtName:
+          type: string
+          example: Beirut
+
+    CourtCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [name, districtId]
+      properties:
+        name:
+          type: string
+          minLength: 1
+        districtId:
+          type: integer
+
+    CourtUpdateRequest:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      description: Send only the fields that change.
+      properties:
+        name:
+          type: string
+          minLength: 1
+        districtId:
+          type: integer
+
+    # --------------------------------------------------------------- Documents
+    DocumentCategory:
+      type: string
+      description: FR-099.
+      enum:
+        - POWER_OF_ATTORNEY
+        - CONTRACT
+        - IDENTITY
+        - COMPANY_RECORDS
+        - PLEADING
+        - JUDGMENT
+        - EVIDENCE
+        - NOTIFICATION
+        - CORRESPONDENCE
+        - FINANCIAL
+        - OTHER
+
+    DocumentOwner:
+      type: object
+      description: Each document belongs to exactly one client, company or case (CK_Documents_OneOwner).
+      required: [kind, id]
+      properties:
+        kind:
+          type: string
+          enum: [client, company, case]
+          example: case
+        id:
+          type: integer
+          example: 88
+
+    Document:
+      type: object
+      description: The storage key is never returned.
+      required: [id, owner, fileName, contentType, fileSizeBytes, uploadedAt, uploadedBy]
+      properties:
+        id:
+          type: integer
+          format: int32
+          readOnly: true
+          example: 9001
+        owner:
+          $ref: '#/components/schemas/DocumentOwner'
+        fileName:
+          type: string
+          description: The original file name, including Arabic names.
+          example: lease-contract.pdf
+        contentType:
+          type: string
+          example: application/pdf
+        fileSizeBytes:
+          type: integer
+          format: int64
+          example: 482113
+        documentCategory:
+          allOf:
+            - $ref: '#/components/schemas/DocumentCategory'
+          nullable: true
+        description:
+          type: string
+          nullable: true
+          example: Signed lease, 2024
+        uploadedAt:
+          type: string
+          format: date-time
+          readOnly: true
+          example: '2026-12-15T11:20:00+02:00'
+        uploadedBy:
+          allOf:
+            - $ref: '#/components/schemas/UserRef'
+          readOnly: true
+
+    DocumentList:
+      type: object
+      required: [items, page, pageSize, totalCount]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Document'
+        page:
+          type: integer
+        pageSize:
+          type: integer
+        totalCount:
+          type: integer
+
+    DocumentUploadForm:
+      type: object
+      required: [file]
+      properties:
+        file:
+          type: string
+          format: binary
+          description: >
+            One file per request. Max 25 MB (placeholder). Allowed: PDF, DOC, DOCX,
+            XLSX, JPG, PNG (placeholder). The API checks the file's real content, not
+            just its extension, and scans it for malware.
+        documentCategory:
+          $ref: '#/components/schemas/DocumentCategory'
+        description:
+          type: string
+          description: Free text, English or Arabic.
+
+    DocumentUpdateRequest:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      description: Send only the fields that change. The file itself cannot change.
+      properties:
+        documentCategory:
+          allOf:
+            - $ref: '#/components/schemas/DocumentCategory'
+          nullable: true
+        description:
+          type: string
+          nullable: true
+        fileName:
+          type: string
+          minLength: 1
+
+    # --------------------------------------------------------------- Dashboard
+    DashboardCard:
+      type: object
+      required: [module, count]
+      properties:
+        module:
+          type: string
+          enum: [clients, companies, cases, users]
+          description: The module the card opens (FR-015).
+          example: cases
+        count:
+          type: integer
+          example: 131
+        activeCount:
+          type: integer
+          description: Cases card only. Cases with caseStatus ACTIVE.
+          example: 87
+
+    DashboardSummary:
+      type: object
+      required: [cards]
+      properties:
+        cards:
+          type: array
+          items:
+            $ref: '#/components/schemas/DashboardCard'
+      example:
+        cards:
+          - module: clients
+            count: 214
+          - module: companies
+            count: 58
+          - module: cases
+            count: 131
+            activeCount: 87
+          - module: users
+            count: 9
+
+    UpcomingHearing:
+      type: object
+      required: [sessionId, sessionDate, caseId, caseSubject, proceedingId, clientOrCompanyName]
+      properties:
+        sessionId:
+          type: integer
+          example: 501
+        sessionDate:
+          $ref: '#/components/schemas/LocalDateTime'
+        caseId:
+          type: integer
+          example: 88
+        caseSubject:
+          type: string
+          example: Unpaid lease
+        proceedingId:
+          type: integer
+          example: 140
+        officialCaseNumber:
+          type: string
+          nullable: true
+          example: 1234/2026
+        courtName:
+          type: string
+          nullable: true
+        courtDegree:
+          allOf:
+            - $ref: '#/components/schemas/CourtDegree'
+          nullable: true
+        judgeRoom:
+          type: string
+          nullable: true
+          example: '3'
+        clientOrCompanyName:
+          type: string
+          example: Rami Haddad
+        assignedLawyer:
+          allOf:
+            - $ref: '#/components/schemas/UserRef'
+          nullable: true
+
+    HearingDay:
+      type: object
+      required: [date, hearings]
+      properties:
+        date:
+          type: string
+          format: date
+          example: '2026-12-17'
+        hearings:
+          type: array
+          description: Ordered by session time.
+          items:
+            $ref: '#/components/schemas/UpcomingHearing'
+
+    UpcomingHearings:
+      type: object
+      required: [from, to, days]
+      properties:
+        from:
+          type: string
+          format: date
+          example: '2026-12-15'
+        to:
+          type: string
+          format: date
+          example: '2026-12-29'
+        days:
+          type: array
+          description: Only days that have hearings, oldest first (FR-017).
+          items:
+            $ref: '#/components/schemas/HearingDay'
+
+    CasesByType:
+      type: object
+      required: [year, total, items]
+      properties:
+        year:
+          type: integer
+          example: 2026
+        total:
+          type: integer
+          example: 64
+        items:
+          type: array
+          description: Highest count first.
+          items:
+            type: object
+            required: [caseType, count]
+            properties:
+              caseType:
+                $ref: '#/components/schemas/CaseType'
+              count:
+                type: integer
+                example: 21
+
+    ActiveCasesByLawyer:
+      type: object
+      required: [items, unassignedActiveCases]
+      properties:
+        items:
+          type: array
+          description: Every active lawyer, highest count first.
+          items:
+            type: object
+            required: [lawyer, activeCases]
+            properties:
+              lawyer:
+                $ref: '#/components/schemas/UserRef'
+              activeCases:
+                type: integer
+                example: 12
+        unassignedActiveCases:
+          type: integer
+          description: Active cases with no assigned lawyer.
+          example: 3
+
+  responses:
+    BadRequest:
+      description: Malformed request, such as bad JSON or a wrong type.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error:
+              code: BAD_REQUEST
+              message: The request could not be read.
+
+    Unauthorized:
+      description: Not signed in, or the session expired or was ended.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          examples:
+            notSignedIn:
+              value:
+                error:
+                  code: NOT_AUTHENTICATED
+                  message: Please sign in.
+            sessionExpired:
+              value:
+                error:
+                  code: SESSION_EXPIRED
+                  message: Your session has expired. Please sign in again.
+            sessionEnded:
+              summary: >
+                The PA deactivated the user, changed their role or permissions, or reset
+                their password (NFR-020).
+              value:
+                error:
+                  code: SESSION_ENDED
+                  message: Your account was changed. Please sign in again.
+
+    ForbiddenNetwork:
+      description: >
+        The request came from outside the office network or VPN. Any signed-in user
+
+        can read these records from inside the network.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          examples:
+            networkNotAllowed: &id001
+              value:
+                error:
+                  code: NETWORK_NOT_ALLOWED
+                  message: Connect through the office network or VPN.
+
+    ForbiddenPaOnly:
+      description: >
+        The user is not the PA, or the request came from outside the office network or VPN.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          examples:
+            paOnly:
+              value:
+                error:
+                  code: PA_ONLY
+                  message: Only the Principal Attorney can manage staff accounts.
+            networkNotAllowed: *id001
+    ForbiddenWrite:
+      description: >
+        The user has read-only access, or the request came from outside the office
+
+        network or VPN.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          examples:
+            writeNotAllowed: &id002
+              value:
+                error:
+                  code: WRITE_NOT_ALLOWED
+                  message: You have read-only access.
+            networkNotAllowed: *id001
+    ForbiddenDelete:
+      description: >
+        The user has no delete permission, or the request came from outside the office
+
+        network or VPN.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          examples:
+            deleteNotAllowed:
+              value:
+                error:
+                  code: DELETE_NOT_ALLOWED
+                  message: You do not have permission to delete records.
+            networkNotAllowed: *id001
+    ForbiddenCreateCase:
+      description: >
+        The user has read-only access, an Admin sent assignedLawyerId, or the request
+
+        came from outside the office network or VPN.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          examples:
+            writeNotAllowed: *id002
+            assignNotAllowed: &id003
+              value:
+                error:
+                  code: ASSIGN_NOT_ALLOWED
+                  message: Only the Principal Attorney can assign a lawyer.
+            networkNotAllowed: *id001
+    ForbiddenAssign:
+      description: >
+        The user is not the PA, or the request came from outside the office network or VPN.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          examples:
+            assignNotAllowed: *id003
+            networkNotAllowed: *id001
+    NotFound:
+      description: The record does not exist, or is outside the user's scope.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error:
+              code: NOT_FOUND
+              message: This record was not found.
+
+    LastPa:
+      description: The change would leave no active PA.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error:
+              code: LAST_PA
+              message: The system must keep at least one active Principal Attorney.
+
+    ValidationFailed:
+      description: A field failed validation.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          examples:
+            invalidValue:
+              value:
+                error:
+                  code: VALIDATION_FAILED
+                  message: Some fields are not valid.
+                  details:
+                    - field: role
+                      code: INVALID_VALUE
+                      message: Role must be PA, LAWYER or ADMIN.
+            requiredField:
+              value:
+                error:
+                  code: VALIDATION_FAILED
+                  message: Some fields are not valid.
+                  details:
+                    - field: phoneNumber1
+                      code: REQUIRED
+                      message: Phone number 1 is required.
+
+    EmailTaken:
+      description: The email is already used by another client.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error:
+              code: EMAIL_TAKEN
+              message: This email is already used by another client.
+              details:
+                - field: email
+                  code: EMAIL_TAKEN
+
+    RegistryNumberTaken:
+      description: The commercial registry number is already used.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error:
+              code: REGISTRY_NUMBER_TAKEN
+              message: This commercial registry number is already used.
+              details:
+                - field: commercialRegistryNumber
+                  code: REGISTRY_NUMBER_TAKEN
+
+    ConfirmationRequired:
+      description: The delete was sent without `confirm=true`.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error:
+              code: CONFIRMATION_REQUIRED
+              message: Please confirm the delete first.
+
+    HasLinkedCases:
+      description: The record is linked to one or more cases, so it cannot be deleted.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error:
+              code: HAS_LINKED_CASES
+              message: This client is linked to 2 cases and cannot be deleted. Delete the cases or move them to another client first.
+              details:
+                - field: cases
+                  code: HAS_LINKED_CASES
+                  count: 2
+
+    CaseNumberTaken:
+      description: >
+        Another proceeding already uses this official case number at this court
+        (UQ_Court_CaseNumber).
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error:
+              code: CASE_NUMBER_TAKEN
+              message: This case number is already used at this court.
+              details:
+                - field: initialProceeding.officialCaseNumber
+                  code: CASE_NUMBER_TAKEN
+
+    CaseValidationFailed:
+      description: A case field failed validation.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          examples:
+            clientOrCompany:
+              summary: Neither or both of clientId and companyId were sent.
+              value:
+                error:
+                  code: VALIDATION_FAILED
+                  message: Some fields are not valid.
+                  details:
+                    - field: clientId
+                      code: CLIENT_OR_COMPANY_REQUIRED
+                      message: Choose either a client or a company.
+            notFound:
+              summary: The client, company or court does not exist.
+              value:
+                error:
+                  code: VALIDATION_FAILED
+                  message: Some fields are not valid.
+                  details:
+                    - field: clientId
+                      code: NOT_FOUND
+                      message: This client was not found.
+            closingDateRequired:
+              summary: The initial proceeding is CLOSED or RESOLVED without a closing date.
+              value:
+                error:
+                  code: VALIDATION_FAILED
+                  message: Some fields are not valid.
+                  details:
+                    - field: initialProceeding.proceedingClosing
+                      code: CLOSING_DATE_REQUIRED
+                      message: Closing date is required when the status is Closed or Resolved.
+            readOnlyField:
+              summary: The request tried to write a derived or protected field.
+              value:
+                error:
+                  code: VALIDATION_FAILED
+                  message: Some fields are not valid.
+                  details:
+                    - field: caseStatus
+                      code: READ_ONLY_FIELD
+                      message: Case status is set from the proceedings.
+
+    InitialProceeding:
+      description: The initial proceeding cannot be deleted (FR-093).
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error:
+              code: INITIAL_PROCEEDING
+              message: The first proceeding of a case cannot be deleted.
+
+    ProceedingValidationFailed:
+      description: A proceeding field failed validation.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          examples:
+            closingDateRequired:
+              summary: The status is CLOSED or RESOLVED without a closing date (FR-058).
+              value:
+                error:
+                  code: VALIDATION_FAILED
+                  message: Some fields are not valid.
+                  details:
+                    - field: proceedingClosing
+                      code: CLOSING_DATE_REQUIRED
+                      message: Closing date is required when the status is Closed or Resolved.
+            closingBeforeOpening:
+              summary: The closing date is before the opening date (CK_Proceeding_Dates).
+              value:
+                error:
+                  code: VALIDATION_FAILED
+                  message: Some fields are not valid.
+                  details:
+                    - field: proceedingClosing
+                      code: CLOSING_BEFORE_OPENING
+                      message: Closing date cannot be before the opening date.
+            closingDateNotAllowed:
+              summary: Draft rule. A closing date was sent with an open status.
+              value:
+                error:
+                  code: VALIDATION_FAILED
+                  message: Some fields are not valid.
+                  details:
+                    - field: proceedingClosing
+                      code: CLOSING_DATE_NOT_ALLOWED
+                      message: Only Closed or Resolved proceedings have a closing date.
+            invalidTransitionType:
+              summary: >
+                A later proceeding used INITIAL_FILING, or the initial proceeding tried to
+                change it.
+              value:
+                error:
+                  code: VALIDATION_FAILED
+                  message: Some fields are not valid.
+                  details:
+                    - field: transitionType
+                      code: INVALID_TRANSITION_TYPE
+                      message: Only the first proceeding is an initial filing.
+            openingBeforeInitial:
+              summary: Draft rule. A later proceeding opens before the initial one.
+              value:
+                error:
+                  code: VALIDATION_FAILED
+                  message: Some fields are not valid.
+                  details:
+                    - field: proceedingOpening
+                      code: OPENING_BEFORE_INITIAL
+                      message: A later proceeding cannot open before the first one.
+            closeStatusInvalid:
+              summary: closeProceeding used a status that does not close the proceeding.
+              value:
+                error:
+                  code: VALIDATION_FAILED
+                  message: Some fields are not valid.
+                  details:
+                    - field: closeProceeding.proceedingStatus
+                      code: INVALID_VALUE
+                      message: Use Closed or Resolved to close a proceeding.
+            notOpenProceeding:
+              summary: >
+                closeProceeding.id is not the case's open proceeding: it is already closed,
+                belongs to another case, or the case has no open proceeding (FR-065).
+              value:
+                error:
+                  code: VALIDATION_FAILED
+                  message: Some fields are not valid.
+                  details:
+                    - field: closeProceeding.id
+                      code: NOT_OPEN_PROCEEDING
+                      message: Choose this case's open proceeding.
+                      recordId: 140
+
+    SessionValidationFailed:
+      description: A session field or the date range failed validation.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          examples:
+            sessionDateRequired:
+              value:
+                error:
+                  code: VALIDATION_FAILED
+                  message: Some fields are not valid.
+                  details:
+                    - field: sessionDate
+                      code: REQUIRED
+                      message: Session date is required.
+            dateRangeTooLong:
+              summary: from and to are more than 92 days apart (GET /sessions).
+              value:
+                error:
+                  code: VALIDATION_FAILED
+                  message: Some fields are not valid.
+                  details:
+                    - field: to
+                      code: DATE_RANGE_TOO_LONG
+                      message: Choose a range of 92 days or less.
+
+    InvalidCredentials:
+      description: Wrong username or password. Both return the same message.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error:
+              code: INVALID_CREDENTIALS
+              message: The username or password is not correct.
+
+    ForbiddenLogin:
+      description: The account is inactive, or the request came from outside the office network or VPN.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          examples:
+            accountInactive:
+              value:
+                error:
+                  code: ACCOUNT_INACTIVE
+                  message: This account is not active. Contact the Principal Attorney.
+            networkNotAllowed:
+              value:
+                error:
+                  code: NETWORK_NOT_ALLOWED
+                  message: Connect through the office network or VPN.
+
+    PasswordValidationFailed:
+      description: The current password is wrong, or the new one is too short.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          examples:
+            currentPasswordWrong:
+              value:
+                error:
+                  code: VALIDATION_FAILED
+                  message: Some fields are not valid.
+                  details:
+                    - field: currentPassword
+                      code: CURRENT_PASSWORD_WRONG
+                      message: Your current password is not correct.
+            passwordTooShort:
+              value:
+                error:
+                  code: VALIDATION_FAILED
+                  message: Some fields are not valid.
+                  details:
+                    - field: newPassword
+                      code: PASSWORD_TOO_SHORT
+                      message: The password must have at least 8 characters.
+
+    ForbiddenPaOrAdmin:
+      description: The user is a lawyer, or the request came from outside the office network or VPN.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          examples:
+            paOrAdminOnly:
+              value:
+                error:
+                  code: PA_OR_ADMIN_ONLY
+                  message: Only the Principal Attorney or an Admin can do this.
+            networkNotAllowed:
+              value:
+                error:
+                  code: NETWORK_NOT_ALLOWED
+                  message: Connect through the office network or VPN.
+
+    NameTaken:
+      description: Another district or court already has this name.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error:
+              code: NAME_TAKEN
+              message: This name is already used.
+              details:
+                - field: name
+                  code: NAME_TAKEN
+
+    DocumentListOk:
+      description: A page of documents, newest first by default.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/DocumentList'
+
+    DocumentCreated:
+      description: Document uploaded.
+      headers:
+        Location:
+          schema:
+            type: string
+          example: /api/v1/documents/9001
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Document'
+
+    FileTooLarge:
+      description: The file is larger than the limit (25 MB, placeholder).
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error:
+              code: FILE_TOO_LARGE
+              message: The file is larger than 25 MB.
+
+    FileTypeNotAllowed:
+      description: The file's real content is not an allowed type (NFR-009).
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error:
+              code: FILE_TYPE_NOT_ALLOWED
+              message: Upload a PDF, Word, Excel, JPG or PNG file.
+
+    DocumentValidationFailed:
+      description: The upload is missing its file, or the file failed the malware scan.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          examples:
+            fileRequired:
+              value:
+                error:
+                  code: VALIDATION_FAILED
+                  message: Some fields are not valid.
+                  details:
+                    - field: file
+                      code: REQUIRED
+                      message: Choose a file to upload.
+            malwareDetected:
+              summary: The malware scan rejected the file (NFR-009).
+              value:
+                error:
+                  code: VALIDATION_FAILED
+                  message: Some fields are not valid.
+                  details:
+                    - field: file
+                      code: MALWARE_DETECTED
+                      message: This file was blocked by the security scan.
+
+    ForbiddenPaDashboard:
+      description: The user is not the PA, or the request came from outside the office network or VPN.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          examples:
+            paOnly:
+              value:
+                error:
+                  code: PA_ONLY
+                  message: Only the Principal Attorney can see this dashboard.
+            networkNotAllowed:
+              value:
+                error:
+                  code: NETWORK_NOT_ALLOWED
+                  message: Connect through the office network or VPN.
+
+    ProceedingConflict:
+      description: >
+        The proceeding clashes with another one of the same case or court. Also returned
+        when another request saved an open proceeding for the same case at the same
+        moment (FR-096).
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          examples:
+            openProceedingExists:
+              summary: The case already has an open proceeding (FR-096).
+              value:
+                error:
+                  code: OPEN_PROCEEDING_EXISTS
+                  message: This case already has an open proceeding. Close it first, or close it in the same request.
+                  details:
+                    - field: closeProceeding
+                      code: OPEN_PROCEEDING_EXISTS
+                      recordId: 140
+            caseNumberTaken:
+              summary: Another proceeding uses this official case number at this court.
+              value:
+                error:
+                  code: CASE_NUMBER_TAKEN
+                  message: This case number is already used at this court.
+                  details:
+                    - field: officialCaseNumber
+                      code: CASE_NUMBER_TAKEN
+
+    LoginLocked:
+      description: >
+        Too many wrong passwords in a row for this username. Login is locked for
+        15 minutes (NFR-021).
+      headers:
+        Retry-After:
+          description: Seconds until login is allowed again.
+          schema:
+            type: integer
+          example: 900
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error:
+              code: LOGIN_LOCKED
+              message: Too many wrong attempts. Try again in 15 minutes.
+
+  requestBodies:
+    DocumentUpload:
+      required: true
+      description: One file per request, as multipart/form-data (NFR-002, NFR-007, NFR-009).
+      content:
+        multipart/form-data:
+          schema:
+            $ref: '#/components/schemas/DocumentUploadForm'
+          encoding:
+            file:
+              contentType: application/pdf, application/msword, application/vnd.openxmlformats-officedocument.wordprocessingml.document, application/vnd.openxmlformats-officedocument.spreadsheetml.sheet, image/jpeg, image/png
