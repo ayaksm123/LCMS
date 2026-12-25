@@ -11,3 +11,338 @@ generator client {
 datasource db {
   provider = "postgresql"
 }
+
+model User {
+  id       String @id @default(uuid())
+  name     String
+  username String @unique
+  passwordHash String
+
+  role      Role    @default(LAWYER)
+  canWrite  Boolean @default(false)
+  canDelete Boolean @default(false)
+
+  isActive  Boolean  @default(true)
+  createdAt DateTime @default(now())
+
+  // Increment to end all of the user's open sessions (NFR-020)
+  sessionVersion Int @default(1)
+
+  createdClients   Client[]  @relation("ClientCreatedBy")
+  updatedClients   Client[]  @relation("ClientUpdatedBy")
+  createdCompanies Company[] @relation("CompanyCreatedBy")
+  updatedCompanies Company[] @relation("CompanyUpdatedBy")
+  createdCases     Case[]    @relation("CaseCreatedBy")
+  updatedCases     Case[]    @relation("CaseUpdatedBy")
+  AssignedCases    Case[]    @relation("AssignedLawyer")
+
+  createdProceedings CaseProceeding[] @relation("ProceedingCreatedBy")
+  updatedProceedings CaseProceeding[] @relation("ProceedingUpdatedBy")
+  uploadedDocuments  Document[]       @relation("DocumentUploadedBy")
+}
+
+model Client {
+  clientID      String    @id @default(uuid())
+  firstName     String
+  lastName      String
+  DOB           DateTime? @db.Date
+  job           String?
+  phone_number1 String
+  phone_number2 String?
+  email         String?   @unique
+  Address1      String?
+  Address2      String?
+  Remarks       String?
+
+  createdAt DateTime @default(now())
+  createdBy String
+  creator   User     @relation("ClientCreatedBy", fields: [createdBy], references: [id])
+
+  updatedAt DateTime? @updatedAt
+  updatedBy String?
+  updater   User?     @relation("ClientUpdatedBy", fields: [updatedBy], references: [id])
+
+  cases     Case[]     @relation("CaseClient")
+  documents Document[] @relation("DocumentClient")
+}
+
+model Company {
+  CompanyID                String         @id @default(uuid())
+  CompanyName              String
+  AdditionalName           String?
+  Address                  String?
+  Type                     CompanyType
+  Status                   CompanyStatus?
+  CommercialRegistryNumber String         @unique
+  FinancialNumber          String?
+  RegistrationPlace        String?
+  DateOfEstablishment      DateTime?      @db.Date
+  CompanyDuration          String?
+  MainActivity             String?
+  Capital                  Decimal?
+  SignatureAuthority       String?
+  CompanyLawyer            String?
+  Notes                    String?
+
+  createdAt DateTime @default(now())
+  createdBy String
+  creator   User     @relation("CompanyCreatedBy", fields: [createdBy], references: [id])
+
+  updatedAt DateTime? @updatedAt
+  updatedBy String?
+  updater   User?     @relation("CompanyUpdatedBy", fields: [updatedBy], references: [id])
+
+  companyShareholders CompanyShareholder[] @relation("refCompany")
+  cases               Case[]               @relation("CaseCompany")
+  documents           Document[]           @relation("DocumentCompany")
+}
+
+model CompanyShareholder {
+  CompanyShareholderID Int     @id @default(autoincrement())
+  CompanyID            String
+  refCompany           Company @relation("refCompany", fields: [CompanyID], references: [CompanyID], onDelete: Cascade)
+  PersonName           String
+  PhoneNumber          String?
+  NumberOfShares       Int?
+}
+
+model Case {
+  CaseID          String     @id @default(uuid())
+  CaseSubject     String
+  CaseType        CaseType
+  Standing        Standing
+  CaseStatus      CaseStatus
+  CaseOpening     DateTime   @db.Date
+  CaseClosing     DateTime?  @db.Date
+  POANumber       String?
+  POANature       String?
+  CaseDescription String?
+  Remarks         String?
+
+  AssignedLawyerId String?
+  AssignedLawyer   User?   @relation("AssignedLawyer", fields: [AssignedLawyerId], references: [id])
+
+  
+  //clientID or CompanyId 
+  clientID String?
+  Client   Client? @relation("CaseClient", fields: [clientID], references: [clientID], onDelete: Restrict)
+
+  CompanyID String?
+  Company   Company? @relation("CaseCompany", fields: [CompanyID], references: [CompanyID], onDelete: Restrict)
+
+  createdAt DateTime @default(now())
+  createdBy String
+  creator   User     @relation("CaseCreatedBy", fields: [createdBy], references: [id])
+
+  updatedAt DateTime? @updatedAt
+  updatedBy String?
+  updater   User?     @relation("CaseUpdatedBy", fields: [updatedBy], references: [id])
+
+  parties     CaseParty[]      @relation("PartyCase")
+  proceedings CaseProceeding[] @relation("CaseProceeding")
+  documents   Document[]       @relation("DocumentCase")
+
+  @@index([AssignedLawyerId])
+  @@index([clientID])
+  @@index([CompanyID])
+}
+
+model CaseParty {
+  partyID  String   @id @default(uuid())
+  Name     String
+  Standing Standing
+  Remarks  String?
+
+  CaseID String
+  Case   Case   @relation("PartyCase", fields: [CaseID], references: [CaseID], onDelete: Cascade)
+}
+
+model CaseProceeding {
+  ProceedingID String @id @default(uuid())
+  CaseID       String
+  Case         Case   @relation("CaseProceeding", fields: [CaseID], references: [CaseID], onDelete: Cascade)
+
+  OfficialCaseNumber String?
+
+
+  CourtID Int?
+  Court   Court? @relation("ProceedingCourt", fields: [CourtID], references: [CourtID], onDelete: Restrict)
+
+  CourtDegree       CourtDegree?
+  JudgeRoom         String?
+  JudgeName         String?
+  ProceedingStatus  ProceedingStatus @default(NEW)
+  ProceedingOpening DateTime         @db.Date
+  ProceedingClosing DateTime?        @db.Date
+
+  TransitionType   TransitionType
+  TransitionReason String?
+
+  Outcome String?
+  Remarks String?
+
+  createdAt DateTime @default(now())
+  createdBy String
+  creator   User     @relation("ProceedingCreatedBy", fields: [createdBy], references: [id])
+
+  updatedAt DateTime? @updatedAt
+  updatedBy String?
+  updater   User?     @relation("ProceedingUpdatedBy", fields: [updatedBy], references: [id])
+
+  sessions CaseSession[] @relation("SessionProceeding")
+
+  @@unique([CourtID, OfficialCaseNumber])
+  @@index([CaseID])
+}
+
+model CaseSession {
+  sessionID   String   @id @default(uuid())
+  Summary     String?
+  SessionDate DateTime
+
+  ProceedingID String
+  Proceeding   CaseProceeding @relation("SessionProceeding", fields: [ProceedingID], references: [ProceedingID], onDelete: Cascade)
+
+  @@index([ProceedingID])
+  @@index([SessionDate])
+}
+
+model District {
+  DistrictID   Int    @id @default(autoincrement())
+  DistrictName String @unique
+
+  courts Court[] @relation("CourtDistrict")
+}
+
+model Court {
+  CourtID   Int    @id @default(autoincrement())
+  CourtName String @unique
+
+  DistrictID Int
+  District   District @relation("CourtDistrict", fields: [DistrictID], references: [DistrictID])
+
+  proceedings CaseProceeding[] @relation("ProceedingCourt")
+}
+
+model Document {
+  DocumentID       String            @id @default(uuid())
+  DocumentCategory DocumentCategory?
+  Description      String?
+  FileName         String
+  StorageKey       String            @unique
+  ContentType      String
+  FileSizeBytes    BigInt
+
+
+  ClientID String?
+  Client   Client? @relation("DocumentClient", fields: [ClientID], references: [clientID], onDelete: Cascade)
+
+  CompanyID String?
+  Company   Company? @relation("DocumentCompany", fields: [CompanyID], references: [CompanyID], onDelete: Cascade)
+
+  CaseID String?
+  Case   Case?   @relation("DocumentCase", fields: [CaseID], references: [CaseID], onDelete: Cascade)
+
+  UploadedAt DateTime @default(now())
+  UploadedBy String
+  uploader   User     @relation("DocumentUploadedBy", fields: [UploadedBy], references: [id])
+
+  @@index([ClientID])
+  @@index([CompanyID])
+  @@index([CaseID])
+}
+
+enum Role {
+  PA
+  LAWYER
+  ADMIN
+}
+
+enum CompanyType {
+  SAL
+  SARL
+  GENERAL_PARTNERSHIP
+  LIMITED_PARTNERSHIP
+  PARTNERSHIP_LIMITED_BY_SHARES
+  HOLDING
+  OFFSHORE
+  SOLE_PROPRIETORSHIP
+  CIVIL_COMPANY
+  FOREIGN_BRANCH
+  OTHER
+}
+
+enum CompanyStatus {
+  ACTIVE
+  SUSPENDED
+  UNDER_LIQUIDATION
+  DISSOLVED
+  STRUCK_OFF
+}
+
+enum CaseType {
+  CIVIL
+  CRIMINAL
+  COMMERCIAL
+  SHARIA
+  ADMINISTRATIVE
+  PERSONAL_STATUS
+  CONSTITUTIONAL
+  CUSTOMS
+  FINANCIAL
+  LABOR
+  ENFORCEMENT
+  ARBITRATION
+  MISCELLANEOUS
+}
+
+enum Standing {
+  PLAINTIFF
+  DEFENDANT
+  OPPOSING_PARTY
+}
+
+enum CaseStatus {
+  ACTIVE
+  PAUSED
+  CLOSED
+}
+
+enum ProceedingStatus {
+  NEW
+  IN_PROGRESS
+  PENDING
+  FROZEN
+  CLOSED
+  RESOLVED
+}
+
+enum TransitionType {
+  INITIAL_FILING
+  COURT_TRANSFER
+  APPEAL
+  CASSATION
+  REMAND
+  OTHER
+}
+
+enum CourtDegree {
+  FIRST_INSTANCE
+  APPEAL
+  CASSATION
+  STATE_COUNCIL
+}
+
+enum DocumentCategory {
+  POWER_OF_ATTORNEY
+  CONTRACT
+  IDENTITY
+  COMPANY_RECORDS
+  PLEADING
+  JUDGMENT
+  EVIDENCE
+  NOTIFICATION
+  CORRESPONDENCE
+  FINANCIAL
+  OTHER
+}
