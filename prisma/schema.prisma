@@ -208,15 +208,17 @@ model CaseSession {
 }
 
 model District {
-  DistrictID   Int    @id @default(autoincrement())
-  DistrictName String @unique
+  DistrictID     Int     @id @default(autoincrement())
+  DistrictNameAr String  @unique
+  DistrictNameEn String? @unique // Show the Arabic name when empty
 
   courts Court[] @relation("CourtDistrict")
 }
 
 model Court {
-  CourtID   Int    @id @default(autoincrement())
-  CourtName String @unique
+  CourtID     Int     @id @default(autoincrement())
+  CourtNameAr String  @unique
+  CourtNameEn String? @unique // Show the Arabic name when empty
 
   DistrictID Int
   District   District @relation("CourtDistrict", fields: [DistrictID], references: [DistrictID])
