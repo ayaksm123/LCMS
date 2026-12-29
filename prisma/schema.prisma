@@ -340,11 +340,6 @@ enum CourtDegree {
   STATE_COUNCIL
 }
 
-enum CapitalCurrency {
-  USD
-  LBP
-  EUR
-}
 
 enum DocumentCategory {
   POWER_OF_ATTORNEY
