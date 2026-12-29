@@ -13,9 +13,9 @@ datasource db {
 }
 
 model User {
-  id       String @id @default(uuid())
-  name     String
-  username String @unique
+  id           String @id @default(uuid())
+  name         String
+  username     String @unique
   passwordHash String
 
   role      Role    @default(LAWYER)
@@ -23,7 +23,7 @@ model User {
   canDelete Boolean @default(false)
 
   isActive  Boolean  @default(true)
-  createdAt DateTime @default(now())
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
 
   // Increment to end all of the user's open sessions (NFR-020)
   sessionVersion Int @default(1)
@@ -34,7 +34,7 @@ model User {
   updatedCompanies Company[] @relation("CompanyUpdatedBy")
   createdCases     Case[]    @relation("CaseCreatedBy")
   updatedCases     Case[]    @relation("CaseUpdatedBy")
-  AssignedCases    Case[]    @relation("AssignedLawyer")
+  assignedCases    Case[]    @relation("AssignedLawyer")
 
   createdProceedings CaseProceeding[] @relation("ProceedingCreatedBy")
   updatedProceedings CaseProceeding[] @relation("ProceedingUpdatedBy")
@@ -42,23 +42,23 @@ model User {
 }
 
 model Client {
-  clientID      String    @id @default(uuid())
-  firstName     String
-  lastName      String
-  DOB           DateTime? @db.Date
-  job           String?
-  phone_number1 String
-  phone_number2 String?
-  email         String?   @unique
-  Address1      String?
-  Address2      String?
-  Remarks       String?
+  clientId     String    @id @default(uuid())
+  firstName    String
+  lastName     String
+  dob          DateTime? @db.Date
+  job          String?
+  phoneNumber1 String
+  phoneNumber2 String?
+  email        String?   @unique
+  address1     String?
+  address2     String?
+  remarks      String?
 
-  createdAt DateTime @default(now())
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
   createdBy String
   creator   User     @relation("ClientCreatedBy", fields: [createdBy], references: [id])
 
-  updatedAt DateTime? @updatedAt
+  updatedAt DateTime? @updatedAt @db.Timestamptz(3)
   updatedBy String?
   updater   User?     @relation("ClientUpdatedBy", fields: [updatedBy], references: [id])
 
@@ -67,28 +67,29 @@ model Client {
 }
 
 model Company {
-  CompanyID                String         @id @default(uuid())
-  CompanyName              String
-  AdditionalName           String?
-  Address                  String?
-  Type                     CompanyType
-  Status                   CompanyStatus?
-  CommercialRegistryNumber String         @unique
-  FinancialNumber          String?
-  RegistrationPlace        String?
-  DateOfEstablishment      DateTime?      @db.Date
-  CompanyDuration          String?
-  MainActivity             String?
-  Capital                  Decimal?
-  SignatureAuthority       String?
-  CompanyLawyer            String?
-  Notes                    String?
+  companyId                String         @id @default(uuid())
+  companyName              String
+  additionalName           String?
+  address                  String?
+  type                     CompanyType
+  status                   CompanyStatus?
+  commercialRegistryNumber String         @unique
+  financialNumber          String?
+  registrationPlace        String?
+  dateOfEstablishment      DateTime?      @db.Date
+  companyDuration          String?
+  mainActivity             String?
+  capital                  Decimal?       @db.Decimal(18, 2)
+  capitalCurrency          Currency? 
+  signatureAuthority       String?
+  companyLawyer            String?
+  notes                    String?
 
-  createdAt DateTime @default(now())
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
   createdBy String
   creator   User     @relation("CompanyCreatedBy", fields: [createdBy], references: [id])
 
-  updatedAt DateTime? @updatedAt
+  updatedAt DateTime? @updatedAt @db.Timestamptz(3)
   updatedBy String?
   updater   User?     @relation("CompanyUpdatedBy", fields: [updatedBy], references: [id])
 
@@ -98,43 +99,42 @@ model Company {
 }
 
 model CompanyShareholder {
-  CompanyShareholderID Int     @id @default(autoincrement())
-  CompanyID            String
-  refCompany           Company @relation("refCompany", fields: [CompanyID], references: [CompanyID], onDelete: Cascade)
-  PersonName           String
-  PhoneNumber          String?
-  NumberOfShares       Int?
+  companyShareholderId Int     @id @default(autoincrement())
+  companyId            String
+  refCompany           Company @relation("refCompany", fields: [companyId], references: [companyId], onDelete: Cascade)
+  personName           String
+  phoneNumber          String?
+  numberOfShares       Int?
 }
 
 model Case {
-  CaseID          String     @id @default(uuid())
-  CaseSubject     String
-  CaseType        CaseType
-  Standing        Standing
-  CaseStatus      CaseStatus
-  CaseOpening     DateTime   @db.Date
-  CaseClosing     DateTime?  @db.Date
-  POANumber       String?
-  POANature       String?
-  CaseDescription String?
-  Remarks         String?
+  caseId          String     @id @default(uuid())
+  caseSubject     String
+  caseType        CaseType
+  standing        Standing
+  caseStatus      CaseStatus
+  caseOpening     DateTime   @db.Date
+  caseClosing     DateTime?  @db.Date
+  poaNumber       String?
+  poaNature       String?
+  caseDescription String?
+  remarks         String?
 
-  AssignedLawyerId String?
-  AssignedLawyer   User?   @relation("AssignedLawyer", fields: [AssignedLawyerId], references: [id])
+  assignedLawyerId String?
+  assignedLawyer   User?   @relation("AssignedLawyer", fields: [assignedLawyerId], references: [id])
 
-  
-  //clientID or CompanyId 
-  clientID String?
-  Client   Client? @relation("CaseClient", fields: [clientID], references: [clientID], onDelete: Restrict)
+  // clientId or companyId 
+  clientId String?
+  client   Client? @relation("CaseClient", fields: [clientId], references: [clientId], onDelete: Restrict)
 
-  CompanyID String?
-  Company   Company? @relation("CaseCompany", fields: [CompanyID], references: [CompanyID], onDelete: Restrict)
+  companyId String?
+  company   Company? @relation("CaseCompany", fields: [companyId], references: [companyId], onDelete: Restrict)
 
-  createdAt DateTime @default(now())
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
   createdBy String
   creator   User     @relation("CaseCreatedBy", fields: [createdBy], references: [id])
 
-  updatedAt DateTime? @updatedAt
+  updatedAt DateTime? @updatedAt @db.Timestamptz(3)
   updatedBy String?
   updater   User?     @relation("CaseUpdatedBy", fields: [updatedBy], references: [id])
 
@@ -142,116 +142,115 @@ model Case {
   proceedings CaseProceeding[] @relation("CaseProceeding")
   documents   Document[]       @relation("DocumentCase")
 
-  @@index([AssignedLawyerId])
-  @@index([clientID])
-  @@index([CompanyID])
+  @@index([assignedLawyerId])
+  @@index([clientId])
+  @@index([companyId])
 }
 
 model CaseParty {
-  partyID  String   @id @default(uuid())
-  Name     String
-  Standing Standing
-  Remarks  String?
+  partyId  String   @id @default(uuid())
+  name     String
+  standing Standing
+  remarks  String?
 
-  CaseID String
-  Case   Case   @relation("PartyCase", fields: [CaseID], references: [CaseID], onDelete: Cascade)
+  caseId String
+  case   Case   @relation("PartyCase", fields: [caseId], references: [caseId], onDelete: Cascade)
 }
 
 model CaseProceeding {
-  ProceedingID String @id @default(uuid())
-  CaseID       String
-  Case         Case   @relation("CaseProceeding", fields: [CaseID], references: [CaseID], onDelete: Cascade)
+  proceedingId String @id @default(uuid())
+  caseId       String
+  case         Case   @relation("CaseProceeding", fields: [caseId], references: [caseId], onDelete: Cascade)
 
-  OfficialCaseNumber String?
+  officialCaseNumber String?
 
+  courtId Int?
+  court   Court? @relation("ProceedingCourt", fields: [courtId], references: [courtId], onDelete: Restrict)
 
-  CourtID Int?
-  Court   Court? @relation("ProceedingCourt", fields: [CourtID], references: [CourtID], onDelete: Restrict)
+  courtDegree       CourtDegree?
+  judgeRoom         String?
+  judgeName         String?
+  proceedingStatus  ProceedingStatus @default(NEW)
+  proceedingOpening DateTime         @db.Date
+  proceedingClosing DateTime?        @db.Date
 
-  CourtDegree       CourtDegree?
-  JudgeRoom         String?
-  JudgeName         String?
-  ProceedingStatus  ProceedingStatus @default(NEW)
-  ProceedingOpening DateTime         @db.Date
-  ProceedingClosing DateTime?        @db.Date
+  transitionType   TransitionType
+  transitionReason String?
 
-  TransitionType   TransitionType
-  TransitionReason String?
+  outcome String?
+  remarks String?
 
-  Outcome String?
-  Remarks String?
-
-  createdAt DateTime @default(now())
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
   createdBy String
   creator   User     @relation("ProceedingCreatedBy", fields: [createdBy], references: [id])
 
-  updatedAt DateTime? @updatedAt
+  updatedAt DateTime? @updatedAt @db.Timestamptz(3)
   updatedBy String?
   updater   User?     @relation("ProceedingUpdatedBy", fields: [updatedBy], references: [id])
 
   sessions CaseSession[] @relation("SessionProceeding")
 
-  @@unique([CourtID, OfficialCaseNumber])
-  @@index([CaseID])
+  @@unique([courtId, officialCaseNumber])
+  @@index([caseId])
 }
 
 model CaseSession {
-  sessionID   String   @id @default(uuid())
-  Summary     String?
-  SessionDate DateTime
+  sessionId   String   @id @default(uuid())
+  summary     String?
+  // An exact moment. Convert to and from Asia/Beirut in the app.
+  sessionDate DateTime @db.Timestamptz(3)
 
-  ProceedingID String
-  Proceeding   CaseProceeding @relation("SessionProceeding", fields: [ProceedingID], references: [ProceedingID], onDelete: Cascade)
+  proceedingId String
+  proceeding   CaseProceeding @relation("SessionProceeding", fields: [proceedingId], references: [proceedingId], onDelete: Cascade)
 
-  @@index([ProceedingID])
-  @@index([SessionDate])
+  @@index([proceedingId])
+  @@index([sessionDate])
 }
 
 model District {
-  DistrictID     Int     @id @default(autoincrement())
-  DistrictNameAr String  @unique
-  DistrictNameEn String? @unique // Show the Arabic name when empty
+  districtId     Int     @id @default(autoincrement())
+  districtNameAr String  @unique
+  districtNameEn String? @unique // Show the Arabic name when empty
 
   courts Court[] @relation("CourtDistrict")
 }
 
 model Court {
-  CourtID     Int     @id @default(autoincrement())
-  CourtNameAr String  @unique
-  CourtNameEn String? @unique // Show the Arabic name when empty
+  courtId     Int     @id @default(autoincrement())
+  courtNameAr String  @unique
+  courtNameEn String? @unique // Show the Arabic name when empty
 
-  DistrictID Int
-  District   District @relation("CourtDistrict", fields: [DistrictID], references: [DistrictID])
+  districtId Int
+  district   District @relation("CourtDistrict", fields: [districtId], references: [districtId])
 
   proceedings CaseProceeding[] @relation("ProceedingCourt")
 }
 
 model Document {
-  DocumentID       String            @id @default(uuid())
-  DocumentCategory DocumentCategory?
-  Description      String?
-  FileName         String
-  StorageKey       String            @unique
-  ContentType      String
-  FileSizeBytes    BigInt
+  documentId       String            @id @default(uuid())
+  documentCategory DocumentCategory?
+  description      String?
+  fileName         String
+  storageKey       String            @unique
+  contentType      String
+  fileSizeBytes    BigInt
 
+  clientId String?
+  client   Client? @relation("DocumentClient", fields: [clientId], references: [clientId], onDelete: Restrict)
 
-  ClientID String?
-  Client   Client? @relation("DocumentClient", fields: [ClientID], references: [clientID], onDelete: Cascade)
+  companyId String?
+  company   Company? @relation("DocumentCompany", fields: [companyId], references: [companyId], onDelete: Restrict)
 
-  CompanyID String?
-  Company   Company? @relation("DocumentCompany", fields: [CompanyID], references: [CompanyID], onDelete: Cascade)
+  caseId String?
+  case   Case?   @relation("DocumentCase", fields: [caseId], references: [caseId], onDelete: Restrict)
 
-  CaseID String?
-  Case   Case?   @relation("DocumentCase", fields: [CaseID], references: [CaseID], onDelete: Cascade)
+  uploadedAt DateTime @default(now()) @db.Timestamptz(3)
+  uploadedBy String
+  uploader   User     @relation("DocumentUploadedBy", fields: [uploadedBy], references: [id])
 
-  UploadedAt DateTime @default(now())
-  UploadedBy String
-  uploader   User     @relation("DocumentUploadedBy", fields: [UploadedBy], references: [id])
-
-  @@index([ClientID])
-  @@index([CompanyID])
-  @@index([CaseID])
+  @@index([clientId])
+  @@index([companyId])
+  @@index([caseId])
 }
 
 enum Role {
@@ -280,6 +279,12 @@ enum CompanyStatus {
   UNDER_LIQUIDATION
   DISSOLVED
   STRUCK_OFF
+}
+
+enum Currency {
+  LBP
+  USD
+  EUR
 }
 
 enum CaseType {
@@ -333,6 +338,12 @@ enum CourtDegree {
   APPEAL
   CASSATION
   STATE_COUNCIL
+}
+
+enum CapitalCurrency {
+  USD
+  LBP
+  EUR
 }
 
 enum DocumentCategory {

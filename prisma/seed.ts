@@ -82,11 +82,11 @@ function hashPassword(password: string) {
 const DAY_MS = 24 * 60 * 60 * 1000;
 const NOW = new Date();
 
-/** Current Beirut wall-clock time, held in the UTC fields: this is how SessionDate is stored. */
-const BEIRUT_NOW = new Date(
-  `${NOW.toLocaleString("sv-SE", { timeZone: "Asia/Beirut" }).replace(" ", "T")}Z`,
-);
-const TODAY = new Date(BEIRUT_NOW.toISOString().slice(0, 10));
+/** Beirut wall-clock time of a moment, held in the UTC fields. */
+const beirutWallClock = (moment: Date) =>
+  new Date(`${moment.toLocaleString("sv-SE", { timeZone: "Asia/Beirut" }).replace(" ", "T")}Z`);
+
+const TODAY = new Date(beirutWallClock(NOW).toISOString().slice(0, 10));
 
 /** Calendar date (for @db.Date columns), counted in days from today. */
 const day = (offset: number) => new Date(TODAY.getTime() + offset * DAY_MS);
@@ -101,7 +101,9 @@ function hearingAt(offset: number, time: string) {
   while ([0, 6].includes(date.getUTCDay())) {
     date.setUTCDate(date.getUTCDate() + (offset < 0 ? -1 : 1));
   }
-  return new Date(`${date.toISOString().slice(0, 10)}T${time}:00Z`);
+  // Read the time as UTC, then subtract Beirut's UTC offset on that date (summer or winter time).
+  const asUtc = new Date(`${date.toISOString().slice(0, 10)}T${time}:00Z`);
+  return new Date(2 * asUtc.getTime() - beirutWallClock(asUtc).getTime());
 }
 
 // ---------------------------------------------------------------------------
@@ -167,19 +169,19 @@ const DISTRICTS: (PlaceName & { courts: PlaceName[] })[] = [
 /** Court IDs by English name, or by Arabic name for courts without an English one. */
 async function seedCourts(tx: Tx) {
   const courtIds = new Map<string, number>();
-  for (const { en: DistrictNameEn, ar: DistrictNameAr, courts } of DISTRICTS) {
+  for (const { en: districtNameEn, ar: districtNameAr, courts } of DISTRICTS) {
     // Both names are unique, so look for either: someone may have corrected one of them.
-    const { DistrictID } =
+    const { districtId } =
       (await tx.district.findFirst({
-        where: { OR: [{ DistrictNameAr }, ...(DistrictNameEn ? [{ DistrictNameEn }] : [])] },
-      })) ?? (await tx.district.create({ data: { DistrictNameAr, DistrictNameEn } }));
+        where: { OR: [{ districtNameAr }, ...(districtNameEn ? [{ districtNameEn }] : [])] },
+      })) ?? (await tx.district.create({ data: { districtNameAr, districtNameEn } }));
 
-    for (const { en: CourtNameEn, ar: CourtNameAr } of courts) {
-      const { CourtID } =
+    for (const { en: courtNameEn, ar: courtNameAr } of courts) {
+      const { courtId } =
         (await tx.court.findFirst({
-          where: { OR: [{ CourtNameAr }, ...(CourtNameEn ? [{ CourtNameEn }] : [])] },
-        })) ?? (await tx.court.create({ data: { CourtNameAr, CourtNameEn, DistrictID } }));
-      courtIds.set(CourtNameEn ?? CourtNameAr, CourtID);
+          where: { OR: [{ courtNameAr }, ...(courtNameEn ? [{ courtNameEn }] : [])] },
+        })) ?? (await tx.court.create({ data: { courtNameAr, courtNameEn, districtId } }));
+      courtIds.set(courtNameEn ?? courtNameAr, courtId);
     }
   }
   return courtIds;
@@ -257,7 +259,7 @@ const CONTENT_TYPES = {
 
 type DocumentSeed = {
   file: `${string}.${keyof typeof CONTENT_TYPES}`;
-  category?: Prisma.DocumentCreateManyInput["DocumentCategory"];
+  category?: Prisma.DocumentCreateManyInput["documentCategory"];
   description?: string;
   bytes?: number;
 };
@@ -269,15 +271,15 @@ function documents(owner: string, uploadedBy: string, uploadedOn: number, docs: 
       const key = `${owner}:document:${i}`;
       const extension = doc.file.split(".").pop() as keyof typeof CONTENT_TYPES;
       return {
-        DocumentID: seedId(key),
-        DocumentCategory: doc.category,
-        Description: doc.description,
-        FileName: doc.file,
-        StorageKey: `seed/${seedId(`file:${key}`)}`,
-        ContentType: CONTENT_TYPES[extension],
-        FileSizeBytes: BigInt(doc.bytes ?? 240_000 + i * 1_337),
-        UploadedAt: stamp(uploadedOn),
-        UploadedBy: uploadedBy,
+        documentId: seedId(key),
+        documentCategory: doc.category,
+        description: doc.description,
+        fileName: doc.file,
+        storageKey: `seed/${seedId(`file:${key}`)}`,
+        contentType: CONTENT_TYPES[extension],
+        fileSizeBytes: BigInt(doc.bytes ?? 240_000 + i * 1_337),
+        uploadedAt: stamp(uploadedOn),
+        uploadedBy,
       };
     }),
   };
@@ -289,21 +291,21 @@ function documents(owner: string, uploadedBy: string, uploadedOn: number, docs: 
 
 type ClientSeed = Omit<
   Prisma.ClientCreateManyInput,
-  "clientID" | "createdAt" | "createdBy" | "updatedAt" | "updatedBy"
+  "clientId" | "createdAt" | "createdBy" | "updatedAt" | "updatedBy"
 > & { by: UserKey; updatedBy?: UserKey; docs?: DocumentSeed[] };
 
 const CLIENTS = {
   karim: {
     firstName: "Karim",
     lastName: "Fares",
-    DOB: new Date("1984-03-12"),
+    dob: new Date("1984-03-12"),
     job: "Civil engineer",
-    phone_number1: "+961 1 000 001",
-    phone_number2: "+961 1 000 002",
+    phoneNumber1: "+961 1 000 001",
+    phoneNumber2: "+961 1 000 002",
     email: "karim.fares@example.com",
-    Address1: "Hamra, Beirut",
-    Address2: "Baabda, Mount Lebanon",
-    Remarks: "Prefers to be contacted in the morning.",
+    address1: "Hamra, Beirut",
+    address2: "Baabda, Mount Lebanon",
+    remarks: "Prefers to be contacted in the morning.",
     by: "admin",
     updatedBy: "nadine",
     docs: [
@@ -314,12 +316,12 @@ const CLIENTS = {
   layla: {
     firstName: "ليلى",
     lastName: "حمدان",
-    DOB: new Date("1991-11-30"),
+    dob: new Date("1991-11-30"),
     job: "معلمة",
-    phone_number1: "+961 1 000 003",
+    phoneNumber1: "+961 1 000 003",
     email: "layla.hamdan@example.com",
-    Address1: "طرابلس، شارع عزمي",
-    Remarks: "تفضّل التواصل باللغة العربية",
+    address1: "طرابلس، شارع عزمي",
+    remarks: "تفضّل التواصل باللغة العربية",
     by: "omar",
     docs: [{ file: "إخراج قيد.pdf", category: "IDENTITY", description: "إخراج قيد فردي" }],
   },
@@ -327,8 +329,8 @@ const CLIENTS = {
   zoe: {
     firstName: "Zoé",
     lastName: "O'Brien-Trād",
-    DOB: new Date("2000-02-29"),
-    phone_number1: "+961 1 000 004",
+    dob: new Date("2000-02-29"),
+    phoneNumber1: "+961 1 000 004",
     email: "zoe.obrien@example.com",
     by: "admin",
   },
@@ -336,27 +338,27 @@ const CLIENTS = {
   georges: {
     firstName: "Georges",
     lastName: "Maalouf",
-    DOB: new Date("1938-07-04"),
+    dob: new Date("1938-07-04"),
     job: "Retired",
-    phone_number1: "+961 1 000 005",
-    Address1: "Zahle, Bekaa",
+    phoneNumber1: "+961 1 000 005",
+    address1: "Zahle, Bekaa",
     by: "inactive",
   },
   // Same full name as another client
   karimNamesake: {
     firstName: "Karim",
     lastName: "Fares",
-    phone_number1: "+961 1 000 006",
-    Remarks: "Not related to the other Karim Fares.",
+    phoneNumber1: "+961 1 000 006",
+    remarks: "Not related to the other Karim Fares.",
     by: "admin",
   },
   // Required fields only, no cases, no documents: can be deleted
-  minimal: { firstName: "Rana", lastName: "Aoun", phone_number1: "+961 1 000 007", by: "pa" },
+  minimal: { firstName: "Rana", lastName: "Aoun", phoneNumber1: "+961 1 000 007", by: "pa" },
   // No cases but has a document: deleting the client also deletes the document (FR-028)
   documentOnly: {
     firstName: "Hassan",
     lastName: "Jaber",
-    phone_number1: "+961 1 000 008",
+    phoneNumber1: "+961 1 000 008",
     by: "adminDelete",
     docs: [{ file: "scan0001.png" }],
   },
@@ -369,19 +371,19 @@ async function seedClients(tx: Tx, users: Users) {
   let created = 0;
   for (const [key, seed] of Object.entries(CLIENTS) as [ClientKey, ClientSeed][]) {
     const { by, updatedBy, docs, ...fields } = seed;
-    const clientID = seedId(`client:${key}`);
+    const clientId = seedId(`client:${key}`);
     // The email is unique, so also look for a client someone else created with it.
     const existing = await tx.client.findFirst({
-      where: { OR: [{ clientID }, ...(fields.email ? [{ email: fields.email }] : [])] },
+      where: { OR: [{ clientId }, ...(fields.email ? [{ email: fields.email }] : [])] },
     });
     if (existing) {
-      ids[key] = existing.clientID;
+      ids[key] = existing.clientId;
       continue;
     }
     await tx.client.create({
       data: {
         ...fields,
-        clientID,
+        clientId,
         createdAt: stamp(-1000),
         createdBy: users[by].id,
         updatedAt: updatedBy ? stamp(-300) : null,
@@ -389,7 +391,7 @@ async function seedClients(tx: Tx, users: Users) {
         documents: documents(`client:${key}`, users[by].id, -1000, docs),
       },
     });
-    ids[key] = clientID;
+    ids[key] = clientId;
     created++;
   }
   return { ids, created };
@@ -401,38 +403,39 @@ async function seedClients(tx: Tx, users: Users) {
 
 type CompanySeed = Omit<
   Prisma.CompanyCreateManyInput,
-  "CompanyID" | "createdAt" | "createdBy" | "updatedAt" | "updatedBy"
+  "companyId" | "createdAt" | "createdBy" | "updatedAt" | "updatedBy"
 > & {
   by: UserKey;
   updatedBy?: UserKey;
-  shareholders?: Omit<Prisma.CompanyShareholderCreateManyInput, "CompanyID">[];
+  shareholders?: Omit<Prisma.CompanyShareholderCreateManyInput, "companyId">[];
   docs?: DocumentSeed[];
 };
 
 // Covers every company type and status, including no status.
 const COMPANIES = {
   cedar: {
-    CompanyName: "Cedar Trading SAL",
-    AdditionalName: "شركة الأرز للتجارة ش.م.ل",
-    Address: "Achrafieh, Beirut",
-    Type: "SAL",
-    Status: "ACTIVE",
-    CommercialRegistryNumber: "DEMO-1001",
-    FinancialNumber: "DEMO-F-1001",
-    RegistrationPlace: "Beirut",
-    DateOfEstablishment: new Date("1998-05-20"),
-    CompanyDuration: "99 years",
-    MainActivity: "Import and export of building materials",
-    Capital: "5000000000.50", // A string keeps the exact decimal value
-    SignatureAuthority: "Chairman, alone",
-    CompanyLawyer: "Samir Haddad",
-    Notes: "Annual general meeting in June.",
+    companyName: "Cedar Trading SAL",
+    additionalName: "شركة الأرز للتجارة ش.م.ل",
+    address: "Achrafieh, Beirut",
+    type: "SAL",
+    status: "ACTIVE",
+    commercialRegistryNumber: "DEMO-1001",
+    financialNumber: "DEMO-F-1001",
+    registrationPlace: "Beirut",
+    dateOfEstablishment: new Date("1998-05-20"),
+    companyDuration: "99 years",
+    mainActivity: "Import and export of building materials",
+    capital: "5000000000.50", // A string keeps the exact decimal value
+    capitalCurrency: "LBP",
+    signatureAuthority: "Chairman, alone",
+    companyLawyer: "Samir Haddad",
+    notes: "Annual general meeting in June.",
     by: "admin",
     updatedBy: "pa",
     shareholders: [
-      { PersonName: "Antoine Gemayel", PhoneNumber: "+961 1 000 101", NumberOfShares: 6000 },
-      { PersonName: "سلمى عيتاني", NumberOfShares: 4000 },
-      { PersonName: "Heirs of Nabil Rizk" }, // Share count not known yet
+      { personName: "Antoine Gemayel", phoneNumber: "+961 1 000 101", numberOfShares: 6000 },
+      { personName: "سلمى عيتاني", numberOfShares: 4000 },
+      { personName: "Heirs of Nabil Rizk" }, // Share count not known yet
     ],
     docs: [
       { file: "commercial-register.pdf", category: "COMPANY_RECORDS" },
@@ -440,83 +443,85 @@ const COMPANIES = {
     ],
   },
   bekaaFoods: {
-    CompanyName: "Bekaa Foods SARL",
-    Type: "SARL",
-    Status: "SUSPENDED",
-    CommercialRegistryNumber: "DEMO-1002",
-    RegistrationPlace: "Zahle",
-    Capital: "5000000",
+    companyName: "Bekaa Foods SARL",
+    type: "SARL",
+    status: "SUSPENDED",
+    commercialRegistryNumber: "DEMO-1002",
+    registrationPlace: "Zahle",
+    capital: "5000000",
+    capitalCurrency: "LBP",
     by: "nadine",
-    shareholders: [{ PersonName: "Georges Maalouf", NumberOfShares: 500 }],
+    shareholders: [{ personName: "Georges Maalouf", numberOfShares: 500 }],
   },
   haddadPartners: {
-    CompanyName: "Rizk & Partners",
-    Type: "GENERAL_PARTNERSHIP",
-    Status: "UNDER_LIQUIDATION",
-    CommercialRegistryNumber: "DEMO-1003",
+    companyName: "Rizk & Partners",
+    type: "GENERAL_PARTNERSHIP",
+    status: "UNDER_LIQUIDATION",
+    commercialRegistryNumber: "DEMO-1003",
     by: "admin",
   },
   coastal: {
-    CompanyName: "Coastal Logistics",
-    Type: "LIMITED_PARTNERSHIP",
-    Status: "DISSOLVED",
-    CommercialRegistryNumber: "DEMO-1004",
+    companyName: "Coastal Logistics",
+    type: "LIMITED_PARTNERSHIP",
+    status: "DISSOLVED",
+    commercialRegistryNumber: "DEMO-1004",
     by: "inactive",
   },
   levant: {
-    CompanyName: "Levant Industries",
-    Type: "PARTNERSHIP_LIMITED_BY_SHARES",
-    Status: "STRUCK_OFF",
-    CommercialRegistryNumber: "DEMO-1005",
+    companyName: "Levant Industries",
+    type: "PARTNERSHIP_LIMITED_BY_SHARES",
+    status: "STRUCK_OFF",
+    commercialRegistryNumber: "DEMO-1005",
     by: "admin",
   },
   // Required fields only: no status, no cases, no children
   minimal: {
-    CompanyName: "Phoenix Holding",
-    Type: "HOLDING",
-    CommercialRegistryNumber: "DEMO-1006",
+    companyName: "Phoenix Holding",
+    type: "HOLDING",
+    commercialRegistryNumber: "DEMO-1006",
     by: "pa",
   },
   // No cases, but shareholders and a document that are deleted with it (FR-036)
   offshore: {
-    CompanyName: "Blue Sea Offshore",
-    Type: "OFFSHORE",
-    Status: "ACTIVE",
-    CommercialRegistryNumber: "DEMO-1007",
-    Capital: "0",
+    companyName: "Blue Sea Offshore",
+    type: "OFFSHORE",
+    status: "ACTIVE",
+    commercialRegistryNumber: "DEMO-1007",
+    capital: "0",
+    capitalCurrency: "USD",
     by: "adminDelete",
-    shareholders: [{ PersonName: "Phoenix Holding", NumberOfShares: 1 }],
+    shareholders: [{ personName: "Phoenix Holding", numberOfShares: 1 }],
     docs: [{ file: "articles.doc", category: "COMPANY_RECORDS" }],
   },
   bakery: {
-    CompanyName: "مؤسسة الفرن الذهبي",
-    Type: "SOLE_PROPRIETORSHIP",
-    Status: "ACTIVE",
-    CommercialRegistryNumber: "DEMO-1008",
-    MainActivity: "مخبز وحلويات",
+    companyName: "مؤسسة الفرن الذهبي",
+    type: "SOLE_PROPRIETORSHIP",
+    status: "ACTIVE",
+    commercialRegistryNumber: "DEMO-1008",
+    mainActivity: "مخبز وحلويات",
     by: "omar",
   },
   civil: {
-    CompanyName: "Al Nour Civil Company",
-    Type: "CIVIL_COMPANY",
-    Status: "ACTIVE",
-    CommercialRegistryNumber: "DEMO-1009",
+    companyName: "Al Nour Civil Company",
+    type: "CIVIL_COMPANY",
+    status: "ACTIVE",
+    commercialRegistryNumber: "DEMO-1009",
     by: "admin",
   },
   branch: {
-    CompanyName: "Example GmbH, Lebanon Branch",
-    Type: "FOREIGN_BRANCH",
-    Status: "ACTIVE",
-    CommercialRegistryNumber: "DEMO-1010",
+    companyName: "Example GmbH, Lebanon Branch",
+    type: "FOREIGN_BRANCH",
+    status: "ACTIVE",
+    commercialRegistryNumber: "DEMO-1010",
     by: "admin",
   },
   // Long name, to test how lists and cards wrap
   cooperative: {
-    CompanyName:
+    companyName:
       "The Mount Lebanon and North Lebanon Agricultural Producers, Exporters and Distributors Cooperative Association",
-    Type: "OTHER",
-    Status: "ACTIVE",
-    CommercialRegistryNumber: "DEMO-1011",
+    type: "OTHER",
+    status: "ACTIVE",
+    commercialRegistryNumber: "DEMO-1011",
     by: "admin",
   },
 } satisfies Record<string, CompanySeed>;
@@ -528,20 +533,20 @@ async function seedCompanies(tx: Tx, users: Users) {
   let created = 0;
   for (const [key, seed] of Object.entries(COMPANIES) as [CompanyKey, CompanySeed][]) {
     const { by, updatedBy, shareholders = [], docs, ...fields } = seed;
-    const CompanyID = seedId(`company:${key}`);
+    const companyId = seedId(`company:${key}`);
     const existing = await tx.company.findFirst({
       where: {
-        OR: [{ CompanyID }, { CommercialRegistryNumber: fields.CommercialRegistryNumber }],
+        OR: [{ companyId }, { commercialRegistryNumber: fields.commercialRegistryNumber }],
       },
     });
     if (existing) {
-      ids[key] = existing.CompanyID;
+      ids[key] = existing.companyId;
       continue;
     }
     await tx.company.create({
       data: {
         ...fields,
-        CompanyID,
+        companyId,
         createdAt: stamp(-1000),
         createdBy: users[by].id,
         updatedAt: updatedBy ? stamp(-200) : null,
@@ -550,7 +555,7 @@ async function seedCompanies(tx: Tx, users: Users) {
         documents: documents(`company:${key}`, users[by].id, -1000, docs),
       },
     });
-    ids[key] = CompanyID;
+    ids[key] = companyId;
     created++;
   }
   return { ids, created };
@@ -563,12 +568,12 @@ async function seedCompanies(tx: Tx, users: Users) {
 type SessionSeed = { on: number; at: string; summary?: string };
 
 type ProceedingSeed = {
-  transition: Prisma.CaseProceedingCreateManyInput["TransitionType"];
-  status: NonNullable<Prisma.CaseProceedingCreateManyInput["ProceedingStatus"]>;
+  transition: Prisma.CaseProceedingCreateManyInput["transitionType"];
+  status: NonNullable<Prisma.CaseProceedingCreateManyInput["proceedingStatus"]>;
   opened: number; // Days from today
   closed?: number;
   court?: string;
-  degree?: Prisma.CaseProceedingCreateManyInput["CourtDegree"];
+  degree?: Prisma.CaseProceedingCreateManyInput["courtDegree"];
   number?: string;
   judge?: string;
   room?: string;
@@ -581,8 +586,8 @@ type ProceedingSeed = {
 
 type CaseSeed = {
   subject: string;
-  type: Prisma.CaseCreateManyInput["CaseType"];
-  standing: Prisma.CaseCreateManyInput["Standing"];
+  type: Prisma.CaseCreateManyInput["caseType"];
+  standing: Prisma.CaseCreateManyInput["standing"];
   // Exactly one owner (CK_Cases_ClientOrCompany)
   owner: { client: ClientKey } | { company: CompanyKey };
   by: UserKey;
@@ -590,7 +595,7 @@ type CaseSeed = {
   poa?: { number: string; nature: string };
   description?: string;
   remarks?: string;
-  parties?: Omit<Prisma.CasePartyCreateManyInput, "partyID" | "CaseID">[];
+  parties?: Omit<Prisma.CasePartyCreateManyInput, "partyId" | "caseId">[];
   proceedings: ProceedingSeed[];
   docs?: DocumentSeed[];
 };
@@ -608,8 +613,8 @@ const CASES: Record<string, CaseSeed> = {
     poa: { number: "DEMO-POA-2001", nature: "General" },
     description: "Claim for undelivered goods and late-delivery penalties.",
     parties: [
-      { Name: "Northern Steel SARL", Standing: "DEFENDANT" },
-      { Name: "Transit Insurance Co.", Standing: "OPPOSING_PARTY", Remarks: "Joined on appeal" },
+      { name: "Northern Steel SARL", standing: "DEFENDANT" },
+      { name: "Transit Insurance Co.", standing: "OPPOSING_PARTY", remarks: "Joined on appeal" },
     ],
     proceedings: [
       {
@@ -686,7 +691,7 @@ const CASES: Record<string, CaseSeed> = {
     lawyer: "omar",
     poa: { number: "DEMO-POA-2002", nature: "خاصة" },
     description: "مطالبة بتعويض الصرف التعسفي وبدل الإنذار.",
-    parties: [{ Name: "مدرسة المستقبل", Standing: "DEFENDANT" }],
+    parties: [{ name: "مدرسة المستقبل", standing: "DEFENDANT" }],
     proceedings: [
       {
         transition: "INITIAL_FILING",
@@ -714,7 +719,7 @@ const CASES: Record<string, CaseSeed> = {
     owner: { client: "karim" },
     by: "admin",
     lawyer: "nadine",
-    parties: [{ Name: "Public Prosecution", Standing: "PLAINTIFF" }],
+    parties: [{ name: "Public Prosecution", standing: "PLAINTIFF" }],
     proceedings: [
       {
         transition: "INITIAL_FILING",
@@ -832,7 +837,7 @@ const CASES: Record<string, CaseSeed> = {
     owner: { company: "cedar" },
     by: "admin",
     lawyer: "omar",
-    parties: [{ Name: "Customs Administration", Standing: "PLAINTIFF" }],
+    parties: [{ name: "Customs Administration", standing: "PLAINTIFF" }],
     proceedings: [
       {
         transition: "INITIAL_FILING",
@@ -956,12 +961,12 @@ function checkCases() {
 function deriveCaseState(proceedings: ProceedingSeed[]) {
   if (proceedings.every(isClosed)) {
     return {
-      CaseStatus: "CLOSED" as const,
-      CaseClosing: day(Math.max(...proceedings.map((p) => p.closed!))),
+      caseStatus: "CLOSED" as const,
+      caseClosing: day(Math.max(...proceedings.map((p) => p.closed!))),
     };
   }
   const isActive = proceedings.some((p) => !isClosed(p) && p.status !== "FROZEN");
-  return { CaseStatus: isActive ? ("ACTIVE" as const) : ("PAUSED" as const), CaseClosing: null };
+  return { caseStatus: isActive ? ("ACTIVE" as const) : ("PAUSED" as const), caseClosing: null };
 }
 
 const sessionId = (caseKey: string, proceeding: number, session: number) =>
@@ -976,8 +981,8 @@ async function seedCases(
 ) {
   let created = 0;
   for (const [key, seed] of Object.entries(CASES)) {
-    const CaseID = seedId(`case:${key}`);
-    if (await tx.case.findUnique({ where: { CaseID }, select: { CaseID: true } })) continue;
+    const caseId = seedId(`case:${key}`);
+    if (await tx.case.findUnique({ where: { caseId }, select: { caseId: true } })) continue;
 
     const createdBy = users[seed.by].id;
     const lawyer = seed.lawyer && users[seed.lawyer];
@@ -985,52 +990,52 @@ async function seedCases(
 
     await tx.case.create({
       data: {
-        CaseID,
-        CaseSubject: seed.subject,
-        CaseType: seed.type,
-        Standing: seed.standing,
+        caseId,
+        caseSubject: seed.subject,
+        caseType: seed.type,
+        standing: seed.standing,
         ...deriveCaseState(seed.proceedings),
-        CaseOpening: day(opened),
-        POANumber: seed.poa?.number,
-        POANature: seed.poa?.nature,
-        CaseDescription: seed.description,
-        Remarks: seed.remarks,
-        AssignedLawyerId: lawyer?.canBeAssigned ? lawyer.id : null,
-        clientID: "client" in seed.owner ? clientIds[seed.owner.client] : null,
-        CompanyID: "company" in seed.owner ? companyIds[seed.owner.company] : null,
+        caseOpening: day(opened),
+        poaNumber: seed.poa?.number,
+        poaNature: seed.poa?.nature,
+        caseDescription: seed.description,
+        remarks: seed.remarks,
+        assignedLawyerId: lawyer?.canBeAssigned ? lawyer.id : null,
+        clientId: "client" in seed.owner ? clientIds[seed.owner.client] : null,
+        companyId: "company" in seed.owner ? companyIds[seed.owner.company] : null,
         createdAt: stamp(opened),
         createdBy,
         updatedAt: null,
         parties: {
           create: seed.parties?.map((party, i) => ({
-            partyID: seedId(`case:${key}:party:${i}`),
+            partyId: seedId(`case:${key}:party:${i}`),
             ...party,
           })),
         },
         proceedings: {
           create: seed.proceedings.map((p, i) => ({
-            ProceedingID: seedId(`case:${key}:proceeding:${i}`),
-            OfficialCaseNumber: p.number,
-            CourtID: p.court === undefined ? null : requireCourt(courtIds, p.court),
-            CourtDegree: p.degree,
-            JudgeRoom: p.room,
-            JudgeName: p.judge,
-            ProceedingStatus: p.status,
-            ProceedingOpening: day(p.opened),
-            ProceedingClosing: p.closed === undefined ? null : day(p.closed),
-            TransitionType: p.transition,
-            TransitionReason: p.reason,
-            Outcome: p.outcome,
-            Remarks: p.remarks,
+            proceedingId: seedId(`case:${key}:proceeding:${i}`),
+            officialCaseNumber: p.number,
+            courtId: p.court === undefined ? null : requireCourt(courtIds, p.court),
+            courtDegree: p.degree,
+            judgeRoom: p.room,
+            judgeName: p.judge,
+            proceedingStatus: p.status,
+            proceedingOpening: day(p.opened),
+            proceedingClosing: p.closed === undefined ? null : day(p.closed),
+            transitionType: p.transition,
+            transitionReason: p.reason,
+            outcome: p.outcome,
+            remarks: p.remarks,
             createdAt: stamp(p.opened),
             createdBy,
             updatedAt: p.updatedBy ? stamp(p.closed ?? p.opened) : null,
             updatedBy: p.updatedBy && users[p.updatedBy].id,
             sessions: {
               create: p.sessions?.map((s, j) => ({
-                sessionID: sessionId(key, i, j),
-                SessionDate: hearingAt(s.on, s.at),
-                Summary: s.summary,
+                sessionId: sessionId(key, i, j),
+                sessionDate: hearingAt(s.on, s.at),
+                summary: s.summary,
               })),
             },
           })),
@@ -1058,12 +1063,12 @@ async function refreshHearings(tx: Tx) {
         if (s.on <= 0) continue;
         const { count } = await tx.caseSession.updateMany({
           where: {
-            sessionID: sessionId(key, i, j),
-            SessionDate: { lt: BEIRUT_NOW },
-            Summary: null,
-            Proceeding: { ProceedingStatus: { notIn: ["CLOSED", "RESOLVED"] } },
+            sessionId: sessionId(key, i, j),
+            sessionDate: { lt: NOW },
+            summary: null,
+            proceeding: { proceedingStatus: { notIn: ["CLOSED", "RESOLVED"] } },
           },
-          data: { SessionDate: hearingAt(s.on, s.at) },
+          data: { sessionDate: hearingAt(s.on, s.at) },
         });
         moved += count;
       }
@@ -1081,7 +1086,8 @@ async function main() {
   checkCases();
 
   const password = chosenPassword ?? randomBytes(12).toString("base64url");
-  const prisma = new PrismaClient({ adapter: new PrismaPg({ connectionString }) });
+  // The adapter drops time zone offsets, so timestamptz is only correct on a UTC connection.
+  const prisma = new PrismaClient({ adapter: new PrismaPg({ connectionString, options: "-c timezone=UTC" }) });
   try {
     const result = await prisma.$transaction(
       async (tx) => {
